@@ -258,8 +258,8 @@ contract AeroRebalancerTest is Test {
         mod.setMaxSlippageBps(70);
         assertEq(uint256(mod.maxSlippageBps()), 70);
 
-        mod.setMaxRebalanceLossBps(150);
-        assertEq(uint256(mod.maxRebalanceLossBps()), 150);
+        mod.setMaxRebalanceLossBps(30);
+        assertEq(uint256(mod.maxRebalanceLossBps()), 30);
 
         mod.setCurrentTokenId(1);
         assertEq(mod.currentTokenId(), 1);
@@ -588,6 +588,20 @@ contract AeroRebalancerTest is Test {
         harness.exposedEnforcePostInvariants(ctx);
     }
 
+    function test_directionalGateAndPpm() public {
+        (AeroRebalancerHarness h,) = _postInvariantFixture(1000);
+        int24 d = h.effectiveDeviation();
+        assertGt(d, 0);
+        assertTrue(h.entry(d / 2, 0, true));
+        assertTrue(h.entry(-d / 2, 0, false));
+        assertFalse(h.entry(d / 2 + 1, 0, true));
+        assertFalse(h.entry(-d / 2 - 1, 0, false));
+        assertTrue(h.entry(-d, 0, true));
+        assertTrue(h.entry(d, 0, false));
+        h.charge(2000000, 1999999);
+        assertEq(h.lossUsedPpm(), 1);
+    }
+
     function test_budgetPersistsUntilSafeReset() public {
         (AeroRebalancerHarness h,) = _postInvariantFixture(1000);
         h.charge(10000, 9940);
@@ -595,13 +609,13 @@ contract AeroRebalancerTest is Test {
         vm.expectRevert(AeroRebalancer.LossBudget.selector);
         h.charge(10000, 9959);
         h.charge(10000, 9960);
-        assertEq(h.lossUsedBps(), 100);
+        assertEq(h.lossUsedPpm(), 10000);
         vm.expectRevert();
         h.resetLossBudget();
         address owner = h.SAFE();
         vm.prank(owner);
         h.resetLossBudget();
-        assertEq(h.lossUsedBps(), 0);
+        assertEq(h.lossUsedPpm(), 0);
     }
 
     function test_waitForConfirmedExit() public {
@@ -744,6 +758,10 @@ contract AeroRebalancerTest is Test {
 }
 
 contract AeroRebalancerHarness is AeroRebalancer {
+    function entry(int24 spot, int24 avg, bool upper) external view returns (bool) {
+        return _entryAllowed(spot, avg, upper);
+    }
+
     function charge(uint256 a, uint256 b) external {
         _chargeLoss(a, b);
     }

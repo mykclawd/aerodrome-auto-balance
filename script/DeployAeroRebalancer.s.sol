@@ -49,7 +49,7 @@ contract DeployAeroRebalancer is Script {
             twapWindow: 600, // 10 min
             maxTickDeviation: 20, // ~0.2% spot vs TWAP
             maxSlippageBps: 50, // 0.5% on swap / mint / withdraw mins
-            maxRebalanceLossBps: 100 // 1% total-value floor
+            maxRebalanceLossBps: 30 // 0.30% maximum loss
         });
 
         vm.startBroadcast();

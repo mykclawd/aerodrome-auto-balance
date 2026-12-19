@@ -49,3 +49,9 @@ See the "Audit log" section below (appended as each onedollaraudit.com report is
 - Added the Safe-reset cumulative loss budget, minimum 100-tick width, tighter deviation gate and 95% reinvestment floor. The preview checks allowances and budget exhaustion but is not a full simulation.
 - Audit 1324 identified price impact from our own swap. At Base block 72595553, staked 100 WETH and 3.3 cbBTC fixtures each failed at both 100 and 200 ticks. After the swap, recheck the observed tick against TWAP and recenter before minting. The event retains the entry tick. The preview estimates the pre-swap range; use a full keeper simulation for execution.
 - All four regression cases passed with the change. Larger trades and thinner markets can still revert. Do not retry a failed simulation blindly or relax the 95% floor. The pinned tests need an archive-capable Base provider.
+
+## Audit 1325 follow-up
+
+- The default per-call loss cap is now 30 bps. The cumulative TWAP-relative budget remains 100 bps, counted in ppm (100 ppm = 1 bp). Read lossUsedPpm() and interpret BudgetReset in ppm. Even an honest trend can consume budget. Neither limit guarantees realized execution costs or total portfolio returns.
+- Entry and preview allow only half the deviation band in the direction of the expected swap (10 ticks at defaults), leaving headroom within the unchanged 20-tick post-swap limit. Extreme impact still reverts deliberately. Simulate before submitting.
+- Use a dedicated keeper, monitor budget and idle funds, and review pending transactions before resetting. Do not automate resets. Verify dependencies and build artifacts before deployment.

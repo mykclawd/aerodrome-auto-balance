@@ -50,7 +50,7 @@ contract AeroRebalancerForkTest is Test {
                 twapWindow: 600,
                 maxTickDeviation: 20,
                 maxSlippageBps: 50,
-                maxRebalanceLossBps: 100
+                maxRebalanceLossBps: 30
             })
         );
         safe.enableModule(address(mod));
@@ -112,7 +112,7 @@ contract AeroRebalancerForkTest is Test {
         assertEq(IERC20Minimal(CBBTC).allowance(address(safe), NPM), 0);
         assertEq(IERC20Minimal(WETH).allowance(address(safe), SWAP_ROUTER), 0);
         assertEq(IERC20Minimal(CBBTC).allowance(address(safe), SWAP_ROUTER), 0);
-        assertGe(ctx.valueAfter, ctx.valueBefore * 9900 / 10_000, "value floor");
+        assertGe(ctx.valueAfter, ctx.valueBefore * 9970 / 10_000, "value floor");
     }
 
     function test_fork_staked_rebalance_priceAboveOldRange() public {
@@ -218,7 +218,7 @@ contract AeroRebalancerForkTest is Test {
                 twapWindow: 600,
                 maxTickDeviation: 20,
                 maxSlippageBps: 50,
-                maxRebalanceLossBps: 100
+                maxRebalanceLossBps: 30
             })
         );
     }

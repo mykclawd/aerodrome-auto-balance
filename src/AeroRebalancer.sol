@@ -36,7 +36,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
     uint256 public constant BPS_DENOM = 10_000;
     uint16 public constant MAX_ALLOWED_SLIPPAGE_BPS = 500;
-    uint16 public constant MAX_ALLOWED_LOSS_BPS = 500;
+    uint16 public constant MAX_ALLOWED_LOSS_BPS = 100;
     int24 public constant MAX_ALLOWED_TICK_DEVIATION = 1000;
     uint32 public constant MIN_TWAP_WINDOW = 60;
 
@@ -66,7 +66,7 @@ contract AeroRebalancer is ReentrancyGuard {
     error LossBudget();
     error Underinvested();
     event BudgetReset(uint256 previous);
-    uint256 public lossUsedBps;
+    uint256 public lossUsedPpm;
     uint256 public constant LOSS_LIMIT_BPS = 100;
     int24 public constant MIN_WIDTH = 100;
     error Cooldown();
@@ -225,15 +225,15 @@ contract AeroRebalancer is ReentrancyGuard {
     /* -------------------------------------------------------------------------- */
 
     function resetLossBudget() external onlySafe {
-        emit BudgetReset(lossUsedBps);
-        lossUsedBps = 0;
+        emit BudgetReset(lossUsedPpm);
+        lossUsedPpm = 0;
     }
 
     function _chargeLoss(uint256 beforeValue, uint256 afterValue) internal {
-        if (beforeValue == 0 || lossUsedBps >= LOSS_LIMIT_BPS) revert LossBudget();
+        if (beforeValue == 0 || lossUsedPpm >= LOSS_LIMIT_BPS * 100) revert LossBudget();
         if (afterValue >= beforeValue) return;
-        lossUsedBps += ((beforeValue - afterValue) * BPS_DENOM - 1) / beforeValue + 1;
-        if (lossUsedBps > LOSS_LIMIT_BPS) revert LossBudget();
+        lossUsedPpm += FullMath.mulDivRoundingUp(beforeValue - afterValue, 1e6, beforeValue);
+        if (lossUsedPpm > LOSS_LIMIT_BPS * 100) revert LossBudget();
     }
 
     // Leave a margin for pool fees, rounding and price impact; never relax swap minimums.
@@ -462,10 +462,16 @@ contract AeroRebalancer is ReentrancyGuard {
 
         // TWAP sanity vs spot
         ctx.twapTick = OracleLibrary.consult(POOL, twapWindow);
-        int24 dev = ctx.currentTick > ctx.twapTick ? ctx.currentTick - ctx.twapTick : ctx.twapTick - ctx.currentTick;
-        if (dev > effectiveDeviation()) revert TwapDeviation();
+        if (!_entryAllowed(ctx.currentTick, ctx.twapTick, ctx.currentTick >= ctx.oldUpper)) revert TwapDeviation();
         if (!_confirmedExit(ctx.currentTick, ctx.twapTick, ctx.oldLower, ctx.oldUpper)) revert UnconfirmedExit();
         ctx.twapSqrtX96 = TickMath.getSqrtRatioAtTick(ctx.twapTick);
+    }
+
+    // Reserve at least half the deviation band when the swap would extend the move.
+    function _entryAllowed(int24 spot, int24 avg, bool upperExit) internal view returns (bool) {
+        int24 limit = effectiveDeviation();
+        int24 signedMove = upperExit ? spot - avg : avg - spot;
+        return signedMove >= -limit && signedMove <= limit / 2;
     }
 
     function _confirmedExit(int24 spot, int24 avg, int24 lower, int24 upper) internal pure returns (bool) {
@@ -687,7 +693,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
         // Count the freshly minted LP and the dust this rebalance left behind (not the idle balances).
         ctx.valueAfter = _valueAtNewRange(ctx, mintedLiquidity, bal0 - ctx.idle0, bal1 - ctx.idle1);
-        uint256 floor = ctx.valueBefore * (BPS_DENOM - maxRebalanceLossBps) / BPS_DENOM;
+        uint256 floor = FullMath.mulDivRoundingUp(ctx.valueBefore, BPS_DENOM - maxRebalanceLossBps, BPS_DENOM);
         if (ctx.valueAfter < floor) revert ValueFloor();
         if (_valueAtNewRange(ctx, mintedLiquidity, 0, 0) * 100 < ctx.valueBefore * 95) revert Underinvested();
     }
@@ -777,7 +783,7 @@ contract AeroRebalancer is ReentrancyGuard {
             r.reason = ModuleDisabled.selector;
             return r;
         }
-        if (lossUsedBps >= LOSS_LIMIT_BPS) {
+        if (lossUsedPpm >= LOSS_LIMIT_BPS * 100) {
             r.reason = LossBudget.selector;
             return r;
         }
@@ -801,8 +807,7 @@ contract AeroRebalancer is ReentrancyGuard {
         }
 
         r.twapTick = OracleLibrary.consult(POOL, twapWindow);
-        int24 dev = currentTick > r.twapTick ? currentTick - r.twapTick : r.twapTick - currentTick;
-        if (dev > effectiveDeviation()) {
+        if (!_entryAllowed(currentTick, r.twapTick, currentTick >= oldUpper)) {
             r.reason = TwapDeviation.selector;
             return r;
         }
