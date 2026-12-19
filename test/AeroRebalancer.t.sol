@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {AerodromeRebalancer} from "../src/AerodromeRebalancer.sol";
+import {AeroRebalancer} from "../src/AeroRebalancer.sol";
 import {MockPool} from "./mocks/MockPool.sol";
 import {MockNPM} from "./mocks/MockNPM.sol";
 import {MockGauge} from "./mocks/MockGauge.sol";
@@ -12,7 +12,7 @@ import {LiquidityAmounts} from "../src/libraries/LiquidityAmounts.sol";
 import {IERC20Minimal} from "../src/interfaces/IERC20Minimal.sol";
 import {INonfungiblePositionManager as INPM} from "../src/interfaces/INonfungiblePositionManager.sol";
 
-contract AerodromeRebalancerTest is Test {
+contract AeroRebalancerTest is Test {
     MockPool internal pool;
     MockNPM internal npm;
     MockGauge internal gaugeMock;
@@ -22,32 +22,50 @@ contract AerodromeRebalancerTest is Test {
     address internal token1 = address(0xB);
     int24 internal constant TICK_SPACING = 100;
 
-    AerodromeRebalancer internal mod;
+    AeroRebalancer internal mod;
 
     function setUp() public {
         gaugeMock = new MockGauge();
         pool = new MockPool(token0, token1, TICK_SPACING, address(gaugeMock));
         npm = new MockNPM();
+        vm.etch(swapRouter, hex"00");
+        vm.etch(safe, address(new MinimalSafe()).code);
         mod = _deploy();
+        MinimalSafe(payable(safe)).enableModule(address(mod));
 
         vm.prank(safe);
         mod.setKeeper(address(this), true);
     }
 
-    function _deploy() internal returns (AerodromeRebalancer) {
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+    function _deploy() internal returns (AeroRebalancer) {
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(pool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
             maxRebalanceLossBps: 100
         });
-        return new AerodromeRebalancer(p);
+        return _create(p);
+    }
+
+    /// @dev Wire the periphery mocks so the constructor's same-factory and gauge checks pass.
+    function _wire(address pool_, address gauge_, address npm_) internal {
+        vm.mockCall(npm_, abi.encodeWithSignature("factory()"), abi.encode(MockPool(pool_).factory()));
+        vm.mockCall(swapRouter, abi.encodeWithSignature("factory()"), abi.encode(MockPool(pool_).factory()));
+        if (gauge_ != address(0) && gauge_.code.length > 0) {
+            MockGauge(gauge_).setWiring(pool_, npm_);
+        }
+    }
+
+    function _create(AeroRebalancer.ConstructorParams memory p) internal returns (AeroRebalancer) {
+        _wire(p.pool, p.gauge, p.npm);
+        return new AeroRebalancer(p);
     }
 
     function _emptyKeepers() internal pure returns (address[] memory keepers) {
@@ -77,12 +95,13 @@ contract AerodromeRebalancerTest is Test {
         initialKeepers[1] = address(0xCA11);
         initialKeepers[2] = address(0xBEEF);
 
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(pool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: initialKeepers,
             twapWindow: 600,
             maxTickDeviation: 50,
@@ -90,121 +109,139 @@ contract AerodromeRebalancerTest is Test {
             maxRebalanceLossBps: 100
         });
 
-        AerodromeRebalancer withKeeper = new AerodromeRebalancer(p);
+        AeroRebalancer withKeeper = _create(p);
         assertTrue(withKeeper.keepers(initialKeepers[0]));
         assertTrue(withKeeper.keepers(initialKeepers[1]));
     }
 
     function test_constructor_revertsOnGaugeMismatch() public {
         MockPool wrongPool = new MockPool(token0, token1, TICK_SPACING, address(0xDEAD));
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(wrongPool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
             maxRebalanceLossBps: 100
         });
-        vm.expectRevert(AerodromeRebalancer.ConfigMismatch.selector);
-        new AerodromeRebalancer(p);
+        AeroRebalancer.ConstructorParams memory wp = p;
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
+        new AeroRebalancer(wp);
     }
 
     function test_constructor_revertsOnSlippageOverHardCap() public {
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(pool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: uint16(501),
             maxRebalanceLossBps: 100
         });
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
-        new AerodromeRebalancer(p);
+        AeroRebalancer.ConstructorParams memory wp = p;
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        new AeroRebalancer(wp);
     }
 
     function test_constructor_revertsOnLossOverHardCap() public {
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(pool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
             maxRebalanceLossBps: uint16(501)
         });
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
-        new AerodromeRebalancer(p);
+        AeroRebalancer.ConstructorParams memory wp = p;
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        new AeroRebalancer(wp);
     }
 
     function test_constructor_revertsOnTickDeviationOverHardCap() public {
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(pool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: int24(1001),
             maxSlippageBps: 50,
             maxRebalanceLossBps: 100
         });
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
-        new AerodromeRebalancer(p);
+        AeroRebalancer.ConstructorParams memory wp = p;
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        new AeroRebalancer(wp);
     }
 
     function test_constructor_revertsOnZeroTickSpacing() public {
         MockPool zeroSpacingPool = new MockPool(token0, token1, 0, address(gaugeMock));
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(zeroSpacingPool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
             maxRebalanceLossBps: 100
         });
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
-        new AerodromeRebalancer(p);
+        AeroRebalancer.ConstructorParams memory wp = p;
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        new AeroRebalancer(wp);
     }
 
     function test_constructor_revertsWhenOracleCardinalityTooLow() public {
         pool.increaseObservationCardinalityNext(1);
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
             safe: safe,
             pool: address(pool),
             gauge: address(gaugeMock),
             npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: true,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
             maxRebalanceLossBps: 100
         });
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
-        new AerodromeRebalancer(p);
+        AeroRebalancer.ConstructorParams memory wp = p;
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        new AeroRebalancer(wp);
     }
 
     function test_setters_revertWhenNotSafe() public {
-        vm.expectRevert(AerodromeRebalancer.NotSafe.selector);
+        vm.expectRevert(AeroRebalancer.NotSafe.selector);
         mod.setTwapWindow(60);
 
-        vm.expectRevert(AerodromeRebalancer.NotSafe.selector);
+        vm.expectRevert(AeroRebalancer.NotSafe.selector);
         mod.setKeeper(address(0xBEEF), true);
     }
 
@@ -221,8 +258,8 @@ contract AerodromeRebalancerTest is Test {
         mod.setMaxSlippageBps(70);
         assertEq(uint256(mod.maxSlippageBps()), 70);
 
-        mod.setMaxRebalanceLossBps(150);
-        assertEq(uint256(mod.maxRebalanceLossBps()), 150);
+        mod.setMaxRebalanceLossBps(30);
+        assertEq(uint256(mod.maxRebalanceLossBps()), 30);
 
         mod.setCurrentTokenId(1);
         assertEq(mod.currentTokenId(), 1);
@@ -239,32 +276,32 @@ contract AerodromeRebalancerTest is Test {
 
     function test_setMaxSlippageBps_rejectsOverflow() public {
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
         mod.setMaxSlippageBps(uint16(501));
     }
 
     function test_setMaxRebalanceLossBps_rejectsOverflow() public {
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
         mod.setMaxRebalanceLossBps(uint16(501));
     }
 
     function test_setMaxTickDeviation_rejectsOverflow() public {
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
         mod.setMaxTickDeviation(int24(1001));
     }
 
     function test_setTwapWindow_revertsWhenOracleCardinalityTooLow() public {
         pool.increaseObservationCardinalityNext(1);
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
         mod.setTwapWindow(120);
     }
 
     function test_setCurrentTokenId_rejectsZero() public {
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
         mod.setCurrentTokenId(0);
     }
 
@@ -273,7 +310,7 @@ contract AerodromeRebalancerTest is Test {
         gaugeMock.setStaked(safe, 1, true);
 
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.ConfigMismatch.selector);
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
         mod.setCurrentTokenId(1);
     }
 
@@ -281,7 +318,7 @@ contract AerodromeRebalancerTest is Test {
         npm.setPositionConfig(1, token0, token1, TICK_SPACING, -1000, 1000, 1e18);
 
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.NotStaked.selector);
+        vm.expectRevert(AeroRebalancer.NotStaked.selector);
         mod.setCurrentTokenId(1);
     }
 
@@ -290,7 +327,7 @@ contract AerodromeRebalancerTest is Test {
         gaugeMock.setStaked(safe, 1, true);
 
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.ConfigMismatch.selector);
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
         mod.setCurrentTokenId(1);
     }
 
@@ -299,7 +336,7 @@ contract AerodromeRebalancerTest is Test {
         gaugeMock.setStaked(safe, 1, true);
 
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.ConfigMismatch.selector);
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
         mod.setCurrentTokenId(1);
     }
 
@@ -308,13 +345,13 @@ contract AerodromeRebalancerTest is Test {
         gaugeMock.setStaked(safe, 1, true);
 
         vm.prank(safe);
-        vm.expectRevert(AerodromeRebalancer.ConfigMismatch.selector);
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
         mod.setCurrentTokenId(1);
     }
 
     function test_rebalance_revertsWhenCallerNotKeeper() public {
         vm.prank(address(0x1234));
-        vm.expectRevert(AerodromeRebalancer.NotSafe.selector);
+        vm.expectRevert(AeroRebalancer.NotKeeper.selector);
         mod.rebalance(block.timestamp);
     }
 
@@ -322,18 +359,18 @@ contract AerodromeRebalancerTest is Test {
         vm.prank(safe);
         mod.pause();
 
-        vm.expectRevert(AerodromeRebalancer.IsPaused.selector);
+        vm.expectRevert(AeroRebalancer.IsPaused.selector);
         mod.rebalance(block.timestamp);
     }
 
     function test_rebalance_revertsWhenDeadlineExpired() public {
         vm.warp(100);
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
         mod.rebalance(block.timestamp - 1);
     }
 
     function test_rebalance_revertsWhenTokenIdUnset() public {
-        vm.expectRevert(AerodromeRebalancer.TokenIdUnset.selector);
+        vm.expectRevert(AeroRebalancer.TokenIdUnset.selector);
         mod.rebalance(block.timestamp);
     }
 
@@ -344,7 +381,7 @@ contract AerodromeRebalancerTest is Test {
         vm.stopPrank();
 
         pool.setSlot0(TickMath.getSqrtRatioAtTick(0), 0);
-        vm.expectRevert(AerodromeRebalancer.InRange.selector);
+        vm.expectRevert(AeroRebalancer.InRange.selector);
         mod.rebalance(block.timestamp);
     }
 
@@ -357,7 +394,7 @@ contract AerodromeRebalancerTest is Test {
         pool.setSlot0(TickMath.getSqrtRatioAtTick(1500), 1500);
         pool.setTickCumulatives(0, 0);
 
-        vm.expectRevert(AerodromeRebalancer.TwapDeviation.selector);
+        vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
         mod.rebalance(block.timestamp);
     }
 
@@ -369,7 +406,7 @@ contract AerodromeRebalancerTest is Test {
         MockPool spotPool = new MockPool(address(token0Mock), address(token1Mock), TICK_SPACING, address(gauge));
         MintSpyNPM spyNpm = new MintSpyNPM(token0Mock, token1Mock, TICK_SPACING, -1000, 1000, 1e18);
 
-        AerodromeRebalancerHarness harness =
+        AeroRebalancerHarness harness =
             _deployHarness(address(safeMock), address(spotPool), address(gauge), address(spyNpm));
         safeMock.enableModule(address(harness));
         token0Mock.mint(address(safeMock), 10e18);
@@ -381,7 +418,7 @@ contract AerodromeRebalancerTest is Test {
         uint160 twapSqrt = TickMath.getSqrtRatioAtTick(-200);
         spotPool.setSlot0(spotSqrt, 200);
 
-        AerodromeRebalancer.RebalanceCtx memory ctx;
+        AeroRebalancer.RebalanceCtx memory ctx;
         ctx.newLower = lower;
         ctx.newUpper = upper;
         ctx.newSqrtA = TickMath.getSqrtRatioAtTick(lower);
@@ -413,9 +450,9 @@ contract AerodromeRebalancerTest is Test {
     }
 
     function test_rangeRatioSwap_handlesZeroLiquidityDustOnRequiredSide() public {
-        AerodromeRebalancerHarness harness = _deployHarness(safe, address(pool), address(gaugeMock), address(npm));
+        AeroRebalancerHarness harness = _deployHarness(safe, address(pool), address(gaugeMock), address(npm));
 
-        AerodromeRebalancer.RebalanceCtx memory ctx;
+        AeroRebalancer.RebalanceCtx memory ctx;
         ctx.sqrtPriceX96 = TickMath.getSqrtRatioAtTick(-265764);
         ctx.twapSqrtX96 = ctx.sqrtPriceX96;
         ctx.newSqrtA = TickMath.getSqrtRatioAtTick(-265780);
@@ -447,9 +484,9 @@ contract AerodromeRebalancerTest is Test {
     }
 
     function test_rangeRatioSwap_handlesPositiveLiquidityDustOnRequiredSide() public {
-        AerodromeRebalancerHarness harness = _deployHarness(safe, address(pool), address(gaugeMock), address(npm));
+        AeroRebalancerHarness harness = _deployHarness(safe, address(pool), address(gaugeMock), address(npm));
 
-        AerodromeRebalancer.RebalanceCtx memory ctx;
+        AeroRebalancer.RebalanceCtx memory ctx;
         ctx.sqrtPriceX96 = TickMath.getSqrtRatioAtTick(-265764);
         ctx.twapSqrtX96 = ctx.sqrtPriceX96;
         ctx.newSqrtA = TickMath.getSqrtRatioAtTick(-265780);
@@ -485,11 +522,11 @@ contract AerodromeRebalancerTest is Test {
         MockPool spotPool = new MockPool(address(token0Mock), address(token1Mock), TICK_SPACING, address(gauge));
         MintSpyNPM spyNpm = new MintSpyNPM(token0Mock, token1Mock, TICK_SPACING, -265850, -265820, 1e18);
 
-        AerodromeRebalancerHarness harness =
+        AeroRebalancerHarness harness =
             _deployHarness(address(safeMock), address(spotPool), address(gauge), address(spyNpm));
         spotPool.setSlot0(TickMath.getSqrtRatioAtTick(-265764), -265764);
 
-        AerodromeRebalancer.RebalanceCtx memory ctx;
+        AeroRebalancer.RebalanceCtx memory ctx;
         ctx.newLower = -265780;
         ctx.newUpper = -265750;
         ctx.newSqrtA = TickMath.getSqrtRatioAtTick(ctx.newLower);
@@ -497,11 +534,14 @@ contract AerodromeRebalancerTest is Test {
         ctx.amount0ToUse = 27;
         ctx.amount1ToUse = 11_366_373;
 
-        vm.expectRevert(AerodromeRebalancer.InvalidParam.selector);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
         harness.exposedMintNewPosition(ctx, block.timestamp + 1);
     }
 
-    function test_enforcePostInvariants_countsIdleSafeBalancesInValueAfter() public {
+    function _postInvariantFixture(uint256 safeToken1Balance)
+        internal
+        returns (AeroRebalancerHarness harness, AeroRebalancer.RebalanceCtx memory ctx)
+    {
         MockERC20 token0Mock = new MockERC20();
         MockERC20 token1Mock = new MockERC20();
         MinimalSafe safeMock = new MinimalSafe();
@@ -509,18 +549,16 @@ contract AerodromeRebalancerTest is Test {
         MockPool valuePool = new MockPool(address(token0Mock), address(token1Mock), TICK_SPACING, address(gauge));
         MintSpyNPM spyNpm = new MintSpyNPM(token0Mock, token1Mock, TICK_SPACING, -1000, 1000, 1);
 
-        AerodromeRebalancerHarness harness =
-            _deployHarness(address(safeMock), address(valuePool), address(gauge), address(spyNpm));
+        harness = _deployHarness(address(safeMock), address(valuePool), address(gauge), address(spyNpm));
         safeMock.enableModule(address(harness));
 
         int24 lower = -500;
         int24 upper = 500;
         valuePool.setSlot0(TickMath.getSqrtRatioAtTick(0), 0);
-        token1Mock.mint(address(safeMock), 1_000);
+        token1Mock.mint(address(safeMock), safeToken1Balance);
         spyNpm.setPositionConfig(42, address(token0Mock), address(token1Mock), TICK_SPACING, lower, upper, 1);
         gauge.setStaked(address(safeMock), 42, true);
 
-        AerodromeRebalancer.RebalanceCtx memory ctx;
         ctx.newTokenId = 42;
         ctx.newLower = lower;
         ctx.newUpper = upper;
@@ -528,33 +566,207 @@ contract AerodromeRebalancerTest is Test {
         ctx.newSqrtB = TickMath.getSqrtRatioAtTick(upper);
         ctx.twapSqrtX96 = TickMath.getSqrtRatioAtTick(0);
         ctx.valueBefore = 1_000;
-
-        uint256 valueAfter = harness.exposedEnforcePostInvariants(ctx);
-        assertGe(valueAfter, 990, "idle token balance should satisfy value floor");
     }
 
-    function _deployHarness(address safe_, address pool_, address gauge_, address npm_)
+    function test_enforcePostInvariants_rejectsDustOnly() public {
+        (AeroRebalancerHarness harness, AeroRebalancer.RebalanceCtx memory ctx) = _postInvariantFixture(1_000);
+        vm.expectRevert(AeroRebalancer.Underinvested.selector);
+        harness.exposedEnforcePostInvariants(ctx);
+    }
+
+    function test_enforcePostInvariants_doesNotCountIdleBalancesInValueAfter() public {
+        (AeroRebalancerHarness harness, AeroRebalancer.RebalanceCtx memory ctx) = _postInvariantFixture(1_000);
+        ctx.idle1 = 1_000; // all of it was already in the Safe before the rebalance
+        vm.expectRevert(AeroRebalancer.ValueFloor.selector);
+        harness.exposedEnforcePostInvariants(ctx);
+    }
+
+    function test_enforcePostInvariants_revertsWhenIdleBalanceSpent() public {
+        (AeroRebalancerHarness harness, AeroRebalancer.RebalanceCtx memory ctx) = _postInvariantFixture(1_000);
+        ctx.idle1 = 1_001;
+        vm.expectRevert(AeroRebalancer.IdleBalanceSpent.selector);
+        harness.exposedEnforcePostInvariants(ctx);
+    }
+
+    function test_directionalGateAndPpm() public {
+        (AeroRebalancerHarness h,) = _postInvariantFixture(1000);
+        int24 d = h.effectiveDeviation();
+        assertGt(d, 0);
+        assertTrue(h.entry(d / 2, 0, true));
+        assertTrue(h.entry(-d / 2, 0, false));
+        assertFalse(h.entry(d / 2 + 1, 0, true));
+        assertFalse(h.entry(-d / 2 - 1, 0, false));
+        assertTrue(h.entry(-d, 0, true));
+        assertTrue(h.entry(d, 0, false));
+        h.charge(2000000, 1999999);
+        assertEq(h.lossUsedPpm(), 1);
+    }
+
+    function test_budgetPersistsUntilSafeReset() public {
+        (AeroRebalancerHarness h,) = _postInvariantFixture(1000);
+        h.charge(10000, 9940);
+        h.charge(10000, 10010);
+        vm.expectRevert(AeroRebalancer.LossBudget.selector);
+        h.charge(10000, 9959);
+        h.charge(10000, 9960);
+        assertEq(h.lossUsedPpm(), 10000);
+        vm.expectRevert();
+        h.resetLossBudget();
+        address owner = h.SAFE();
+        vm.prank(owner);
+        h.resetLossBudget();
+        assertEq(h.lossUsedPpm(), 0);
+    }
+
+    function test_waitForConfirmedExit() public {
+        _setValidPosition(1, -1000, 1000, 1e18);
+        vm.prank(safe);
+        mod.setCurrentTokenId(1);
+        pool.setSlot0(TickMath.getSqrtRatioAtTick(1001), 1001);
+        pool.setTickCumulatives(0, int56(999) * 600);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.UnconfirmedExit.selector);
+        vm.expectRevert(AeroRebalancer.UnconfirmedExit.selector);
+        mod.rebalance(block.timestamp);
+        assertEq(mod.nextRebalanceAt(), 0);
+    }
+
+    function test_rebalance_revertsInsideGaugePenaltyWindow() public {
+        gaugeMock.setPenalty(150, 1_000_000);
+        _setValidPosition(1, -1000, 1000, 1e18);
+        vm.prank(safe);
+        mod.setCurrentTokenId(1);
+        pool.setSlot0(TickMath.getSqrtRatioAtTick(1500), 1500);
+        pool.setTickCumulatives(0, int56(1500) * 600);
+
+        vm.expectRevert(AeroRebalancer.PenaltyWindow.selector);
+        mod.rebalance(block.timestamp);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
+
+        vm.roll(block.number + 150);
+        vm.mockCall(token0, abi.encodeWithSelector(IERC20Minimal.allowance.selector), abi.encode(uint256(0)));
+        vm.mockCall(token1, abi.encodeWithSelector(IERC20Minimal.allowance.selector), abi.encode(uint256(0)));
+        assertTrue(mod.previewRebalance().reason != AeroRebalancer.PenaltyWindow.selector, "window elapsed");
+    }
+
+    function test_rebalance_revertsWhenModuleDisabled() public {
+        MinimalSafe fresh = new MinimalSafe();
+        AeroRebalancerHarness h = _deployHarness(address(fresh), address(pool), address(gaugeMock), address(npm));
+        vm.prank(address(fresh));
+        h.setKeeper(address(this), true);
+        vm.expectRevert(AeroRebalancer.ModuleDisabled.selector);
+        h.rebalance(block.timestamp);
+    }
+
+    function test_constructor_revertsOnNpmFactoryMismatch() public {
+        AeroRebalancer.ConstructorParams memory p = _params(address(pool), address(gaugeMock), true);
+        _wire(address(pool), address(gaugeMock), address(npm));
+        vm.mockCall(address(npm), abi.encodeWithSignature("factory()"), abi.encode(address(0xBAD)));
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
+        new AeroRebalancer(p);
+    }
+
+    function test_constructor_revertsOnRouterFactoryMismatch() public {
+        AeroRebalancer.ConstructorParams memory p = _params(address(pool), address(gaugeMock), true);
+        _wire(address(pool), address(gaugeMock), address(npm));
+        vm.mockCall(swapRouter, abi.encodeWithSignature("factory()"), abi.encode(address(0xBAD)));
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
+        new AeroRebalancer(p);
+    }
+
+    function test_constructor_revertsOnGaugeNftMismatch() public {
+        AeroRebalancer.ConstructorParams memory p = _params(address(pool), address(gaugeMock), true);
+        _wire(address(pool), address(gaugeMock), address(npm));
+        gaugeMock.setWiring(address(pool), address(0xBAD));
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
+        new AeroRebalancer(p);
+    }
+
+    function test_constructor_feeMode_rejectsGaugeAndAcceptsZero() public {
+        AeroRebalancer.ConstructorParams memory wp = _params(address(pool), address(gaugeMock), false);
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
+        new AeroRebalancer(wp);
+
+        AeroRebalancer feeMod = _create(_params(address(pool), address(0), false));
+        assertFalse(feeMod.STAKED());
+        assertEq(feeMod.GAUGE(), address(0));
+    }
+
+    function test_constructor_revertsOnTwapWindowBelowMinimum() public {
+        AeroRebalancer.ConstructorParams memory p = _params(address(pool), address(gaugeMock), true);
+        p.twapWindow = 59;
+        AeroRebalancer.ConstructorParams memory wp = p;
+        _wire(wp.pool, wp.gauge, wp.npm);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        new AeroRebalancer(wp);
+    }
+
+    function test_feeMode_setCurrentTokenId_requiresSafeOwnership() public {
+        AeroRebalancer feeMod = _create(_params(address(pool), address(0), false));
+        npm.setPositionConfig(1, token0, token1, TICK_SPACING, -1000, 1000, 1e18);
+        vm.mockCall(address(npm), abi.encodeWithSignature("ownerOf(uint256)", 1), abi.encode(address(0xBAD)));
+        vm.prank(safe);
+        vm.expectRevert(AeroRebalancer.NotOwned.selector);
+        feeMod.setCurrentTokenId(1);
+
+        vm.mockCall(address(npm), abi.encodeWithSignature("ownerOf(uint256)", 1), abi.encode(safe));
+        vm.prank(safe);
+        feeMod.setCurrentTokenId(1);
+        assertEq(feeMod.currentTokenId(), 1);
+    }
+
+    function _params(address pool_, address gauge_, bool staked)
         internal
-        returns (AerodromeRebalancerHarness)
+        view
+        returns (AeroRebalancer.ConstructorParams memory)
     {
-        AerodromeRebalancer.ConstructorParams memory p = AerodromeRebalancer.ConstructorParams({
-            safe: safe_,
+        return AeroRebalancer.ConstructorParams({
+            safe: safe,
             pool: pool_,
             gauge: gauge_,
-            npm: npm_,
+            npm: address(npm),
             swapRouter: swapRouter,
+            stakeInGauge: staked,
             initialKeepers: _emptyKeepers(),
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
             maxRebalanceLossBps: 100
         });
-        return new AerodromeRebalancerHarness(p);
+    }
+
+    function _deployHarness(address safe_, address pool_, address gauge_, address npm_)
+        internal
+        returns (AeroRebalancerHarness)
+    {
+        AeroRebalancer.ConstructorParams memory p = AeroRebalancer.ConstructorParams({
+            safe: safe_,
+            pool: pool_,
+            gauge: gauge_,
+            npm: npm_,
+            swapRouter: swapRouter,
+            stakeInGauge: true,
+            initialKeepers: _emptyKeepers(),
+            twapWindow: 600,
+            maxTickDeviation: 50,
+            maxSlippageBps: 50,
+            maxRebalanceLossBps: 100
+        });
+        _wire(pool_, gauge_, npm_);
+        return new AeroRebalancerHarness(p);
     }
 }
 
-contract AerodromeRebalancerHarness is AerodromeRebalancer {
-    constructor(ConstructorParams memory p) AerodromeRebalancer(p) {}
+contract AeroRebalancerHarness is AeroRebalancer {
+    function entry(int24 spot, int24 avg, bool upper) external view returns (bool) {
+        return _entryAllowed(spot, avg, upper);
+    }
+
+    function charge(uint256 a, uint256 b) external {
+        _chargeLoss(a, b);
+    }
+
+    constructor(ConstructorParams memory p) AeroRebalancer(p) {}
 
     function exposedMintNewPosition(RebalanceCtx memory ctx, uint256 deadline) external returns (uint256) {
         return _mintNewPosition(ctx, deadline);
@@ -697,6 +909,14 @@ contract MintSpyNPM is INPM {
     function approve(address, uint256) external pure {}
 
     function ownerOf(uint256) external pure returns (address) {
+        return address(0);
+    }
+
+    function getApproved(uint256) external pure returns (address) {
+        return address(0);
+    }
+
+    function factory() external pure returns (address) {
         return address(0);
     }
 }
