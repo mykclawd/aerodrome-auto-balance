@@ -223,6 +223,47 @@ contract AeroRebalancerForkTest is Test {
         );
     }
 
+    function test_configurableWidthStaked() public {
+        _checkWidth(true, 30);
+    }
+
+    function test_configurableWidthFees() public {
+        _checkWidth(false, 150);
+    }
+
+    function _checkWidth(bool staked, int24 width) internal {
+        vm.skip(!forkAvailable);
+        vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
+        safe = new MinimalSafe();
+        AeroRebalancer mod = _deploy(staked);
+        (uint256 oldId,,) = _mint(100, 200, 1e18, 0);
+        if (staked) _stake(oldId);
+        vm.startPrank(address(safe));
+        mod.setCurrentTokenId(oldId);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setTargetWidth(9);
+        mod.setTargetWidth(10);
+        mod.setTargetWidth(width);
+        mod.setCooldown(180);
+        vm.stopPrank();
+        assertEq(mod.currentTokenId(), oldId);
+        vm.roll(block.number + 200);
+        AeroRebalancer.PreviewResult memory r = mod.previewRebalance();
+        assertTrue(r.canRebalance);
+        assertEq(r.newUpper - r.newLower, width);
+        vm.prank(keeper);
+        AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
+        _assertCentered(mod, ctx, width);
+        uint256 unlock = block.timestamp + 180;
+        assertEq(mod.nextRebalanceAt(), unlock);
+        vm.startPrank(address(safe));
+        mod.setCooldown(60);
+        mod.setTargetWidth(0);
+        vm.stopPrank();
+        assertEq(mod.nextRebalanceAt(), unlock);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.Cooldown.selector);
+    }
+
     // Pinned regression for audit 1324: both directions reverted Underinvested before recentering.
     function _size(int24 width, bool sellWeth, uint256 units) internal {
         vm.skip(!forkAvailable);

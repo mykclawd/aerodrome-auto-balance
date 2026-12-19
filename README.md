@@ -1,6 +1,6 @@
 # Aero Auto-Balance
 
-`AeroRebalancer` is a [**Gnosis Safe module**](https://docs.safe.global/advanced/smart-account-modules) for **Base**. It centers an **Aero (aero.xyz) Slipstream** concentrated-liquidity position on the pool's current tick by withdrawing liquidity, swapping as needed, minting a new position with the **same tick width**, and enforcing TWAP-deviation, slippage, deadline, idle-balance, and LP-principal value-floor checks. `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers; configuring the Safe, enabling the module, and setting strategy parameters stays with Safe owners.
+`AeroRebalancer` is a [**Gnosis Safe module**](https://docs.safe.global/advanced/smart-account-modules) for **Base**. It centers an **Aero (aero.xyz) Slipstream** concentrated-liquidity position on the pool's current tick by withdrawing liquidity, swapping as needed, minting a new position with the **current width by default or a Safe-selected width**, and enforcing TWAP-deviation, slippage, deadline, idle-balance, and LP-principal value-floor checks. `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers; configuring the Safe, enabling the module, and setting strategy parameters stays with Safe owners.
 
 Each deployment picks one immutable reward mode:
 
@@ -162,7 +162,13 @@ SPDX-License-Identifier: MIT (see contract headers).
 
 ## Operating limits after audit 1322
 
-Use widths of at least 100 ticks (about 1% total at spacing 1). This excludes three-tick strategies. The deployment uses 600 seconds for TWAP and cooldown, a 20-tick deviation gate and 50 bps slippage. Effective deviation cannot exceed half the numerical slippage setting in ticks. Fees and impact can still cause a revert. Simulate from the keeper before sending; preview is not an execution guarantee.
+This revision requires a new module deployment and Safe authorization. Merging does not change an existing module. The previous audits do not cover this revision.
+
+- Only the Safe can call `setTargetWidth(int24)`. Use total width in ticks, not half-width or the pool’s fixed tick spacing. Tracked and target widths must be 10–20,000 ticks and aligned to pool spacing. On Base CL1, 30 ticks spans about 0.30% in total. A narrow range may fail the existing TWAP or reinvestment checks.
+- Setting a target does not trade or change the current NFT. The next eligible rebalance uses it and it persists. Set `0` to inherit the then-current NFT width, not necessarily the original 100 ticks. Preview estimates the new range before price impact.
+- Only the Safe can call `setCooldown(uint32)` with 60–86,400 seconds. It initializes from the constructor TWAP window and then changes independently. A running cooldown keeps its deadline. The gauge penalty window and keeper polling interval still apply.
+
+The deployment uses 600 seconds for TWAP and cooldown, a 20-tick deviation gate and 50 bps slippage. Effective deviation cannot exceed half the numerical slippage setting in ticks. Fees and impact can still cause a revert. Simulate from the keeper before sending; preview is not an execution guarantee.
 
 The new NFT alone must hold at least 95% of the protected starting value at TWAP. A transaction that would leave more behind without offsetting gains reverts. Reduce position size or widen the range if this persists.
 

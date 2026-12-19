@@ -237,6 +237,33 @@ contract AeroRebalancerTest is Test {
         new AeroRebalancer(wp);
     }
 
+    function test_widthAndCooldown() public {
+        assertEq(mod.targetWidth(), 0);
+        assertEq(mod.cooldown(), 600);
+        vm.expectRevert(AeroRebalancer.NotSafe.selector);
+        mod.setTargetWidth(100);
+        vm.expectRevert(AeroRebalancer.NotSafe.selector);
+        mod.setCooldown(60);
+        vm.startPrank(safe);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setTargetWidth(101); // mock spacing is 100
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setTargetWidth(20100);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setCooldown(59);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setCooldown(86401);
+        mod.setTargetWidth(20000);
+        assertEq(mod.targetWidth(), 20000);
+        mod.setTargetWidth(0);
+        assertEq(mod.targetWidth(), 0);
+        mod.setCooldown(60);
+        assertEq(mod.twapWindow(), 600);
+        mod.setTwapWindow(900);
+        assertEq(mod.cooldown(), 60);
+        vm.stopPrank();
+    }
+
     function test_setters_revertWhenNotSafe() public {
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
         mod.setTwapWindow(60);

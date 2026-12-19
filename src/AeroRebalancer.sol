@@ -68,10 +68,21 @@ contract AeroRebalancer is ReentrancyGuard {
     event BudgetReset(uint256 previous);
     uint256 public lossUsedPpm;
     uint256 public constant LOSS_LIMIT_BPS = 100;
-    int24 public constant MIN_WIDTH = 100;
+    /// @dev Hard floor for any range the module tracks or mints. Narrow ranges rebalance more often and spend
+    ///      the loss budget faster; the Safe chooses the operating width with `setTargetWidth`.
+    int24 public constant MIN_WIDTH = 10;
+    int24 public constant MAX_WIDTH = 20_000;
+    uint32 public constant MIN_COOLDOWN = 60;
+    uint32 public constant MAX_COOLDOWN = 1 days;
     error Cooldown();
     error UnconfirmedExit();
     uint256 public nextRebalanceAt;
+    /// @notice Width (in ticks) used for the next minted range. 0 keeps the current position's width.
+    int24 public targetWidth;
+    /// @notice Minimum seconds between successful rebalances.
+    uint32 public cooldown;
+    event TargetWidthSet(int24 previous, int24 current);
+    event CooldownSet(uint32 previous, uint32 current);
 
     uint16 public maxSlippageBps;
     uint16 public maxRebalanceLossBps;
@@ -163,7 +174,7 @@ contract AeroRebalancer is ReentrancyGuard {
             revert ZeroAddress();
         }
         if (
-            p.twapWindow < MIN_TWAP_WINDOW || p.maxSlippageBps > MAX_ALLOWED_SLIPPAGE_BPS
+            p.twapWindow < MIN_TWAP_WINDOW || p.twapWindow > MAX_COOLDOWN || p.maxSlippageBps > MAX_ALLOWED_SLIPPAGE_BPS
                 || p.maxRebalanceLossBps > MAX_ALLOWED_LOSS_BPS || p.maxTickDeviation < 0
                 || p.maxTickDeviation > MAX_ALLOWED_TICK_DEVIATION
         ) {
@@ -207,6 +218,7 @@ contract AeroRebalancer is ReentrancyGuard {
         _validateTwapWindow(poolI, p.twapWindow);
 
         twapWindow = p.twapWindow;
+        cooldown = p.twapWindow; // v2 behavior: one TWAP window between rebalances
         maxTickDeviation = p.maxTickDeviation;
         maxSlippageBps = p.maxSlippageBps;
         maxRebalanceLossBps = p.maxRebalanceLossBps;
@@ -248,12 +260,29 @@ contract AeroRebalancer is ReentrancyGuard {
             INPM(NPM).positions(newId);
         if (
             token0 != TOKEN0 || token1 != TOKEN1 || spacing != TICK_SPACING || liq == 0
-                || tickUpper - tickLower < MIN_WIDTH || (tickLower % TICK_SPACING) != 0
-                || (tickUpper % TICK_SPACING) != 0
+                || tickUpper - tickLower < MIN_WIDTH || tickUpper - tickLower > MAX_WIDTH
+                || (tickLower % TICK_SPACING) != 0 || (tickUpper % TICK_SPACING) != 0
         ) revert ConfigMismatch();
         _requireCustody(newId);
         emit CurrentTokenIdSet(currentTokenId, newId);
         currentTokenId = newId;
+    }
+
+    /// @notice Set the width of the next minted range. Takes effect at the next (out-of-range) rebalance;
+    ///         0 restores "keep the current position's width".
+    function setTargetWidth(int24 newWidth) external onlySafe {
+        if (newWidth != 0 && (newWidth < MIN_WIDTH || newWidth > MAX_WIDTH || newWidth % TICK_SPACING != 0)) {
+            revert InvalidParam();
+        }
+        emit TargetWidthSet(targetWidth, newWidth);
+        targetWidth = newWidth;
+    }
+
+    /// @notice Set the minimum time between successful rebalances. Does not shorten a cooldown already running.
+    function setCooldown(uint32 newCooldown) external onlySafe {
+        if (newCooldown < MIN_COOLDOWN || newCooldown > MAX_COOLDOWN) revert InvalidParam();
+        emit CooldownSet(cooldown, newCooldown);
+        cooldown = newCooldown;
     }
 
     function setTwapWindow(uint32 newWindow) external onlySafe {
@@ -331,7 +360,7 @@ contract AeroRebalancer is ReentrancyGuard {
         if (!isModuleEnabled()) revert ModuleDisabled();
 
         if (block.timestamp < nextRebalanceAt) revert Cooldown();
-        nextRebalanceAt = block.timestamp + twapWindow;
+        nextRebalanceAt = block.timestamp + cooldown;
         ctx.tokenId = currentTokenId;
         if (ctx.tokenId == 0) revert TokenIdUnset();
 
@@ -478,10 +507,17 @@ contract AeroRebalancer is ReentrancyGuard {
         return (spot < lower && avg < lower) || (spot >= upper && avg >= upper);
     }
 
-    /// @dev Inherit width, recenter on `currentTick`. Aligns to TICK_SPACING grid.
+    /// @dev Width for the next range: the Safe's target if set, otherwise the current position's width.
+    function _nextWidth(int24 oldLower, int24 oldUpper) internal view returns (int24) {
+        int24 w = targetWidth;
+        return w != 0 ? w : oldUpper - oldLower;
+    }
+
+    /// @dev Recenter on `currentTick` at `_nextWidth`. Aligns to TICK_SPACING grid.
     function _computeNewTicks(RebalanceCtx memory ctx) internal view {
-        (int24 lower, int24 upper) = _centeredRange(ctx.currentTick, ctx.oldUpper - ctx.oldLower);
-        if (upper - lower != ctx.oldUpper - ctx.oldLower) revert WidthChanged();
+        int24 width = _nextWidth(ctx.oldLower, ctx.oldUpper);
+        (int24 lower, int24 upper) = _centeredRange(ctx.currentTick, width);
+        if (upper - lower != width || width < MIN_WIDTH) revert WidthChanged();
         if (!(ctx.currentTick >= lower && ctx.currentTick < upper)) revert NotInRange();
         if (lower < TickMath.MIN_TICK || upper > TickMath.MAX_TICK) revert NotInRange();
         if (ctx.twapTick < lower || ctx.twapTick >= upper) revert NotInRange();
@@ -493,7 +529,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
     function _centeredRange(int24 tick, int24 width) internal view returns (int24 lower, int24 upper) {
         lower = _floorToSpacing(tick - width / 2);
-        upper = lower + width; // width is a multiple of TICK_SPACING because old position was aligned
+        upper = lower + width; // width is a multiple of TICK_SPACING (aligned position or validated target)
         if (tick >= upper) {
             lower += TICK_SPACING;
             upper += TICK_SPACING;
@@ -821,7 +857,7 @@ contract AeroRebalancer is ReentrancyGuard {
             return r;
         }
 
-        (r.newLower, r.newUpper) = _centeredRange(currentTick, oldUpper - oldLower);
+        (r.newLower, r.newUpper) = _centeredRange(currentTick, _nextWidth(oldLower, oldUpper));
         if (
             r.twapTick < r.newLower || r.twapTick >= r.newUpper
                 || !(currentTick >= r.newLower && currentTick < r.newUpper) || r.newLower < TickMath.MIN_TICK
