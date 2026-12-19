@@ -63,6 +63,12 @@ contract AeroRebalancer is ReentrancyGuard {
     uint256 public currentTokenId;
     uint32 public twapWindow;
     int24 public maxTickDeviation;
+    error LossBudget();
+    error Underinvested();
+    event BudgetReset(uint256 previous);
+    uint256 public lossUsedBps;
+    uint256 public constant LOSS_LIMIT_BPS = 100;
+    int24 public constant MIN_WIDTH = 100;
     error Cooldown();
     error UnconfirmedExit();
     uint256 public nextRebalanceAt;
@@ -218,13 +224,32 @@ contract AeroRebalancer is ReentrancyGuard {
     /*                              Safe-only setters                              */
     /* -------------------------------------------------------------------------- */
 
+    function resetLossBudget() external onlySafe {
+        emit BudgetReset(lossUsedBps);
+        lossUsedBps = 0;
+    }
+
+    function _chargeLoss(uint256 beforeValue, uint256 afterValue) internal {
+        if (beforeValue == 0 || lossUsedBps >= LOSS_LIMIT_BPS) revert LossBudget();
+        if (afterValue >= beforeValue) return;
+        lossUsedBps += ((beforeValue - afterValue) * BPS_DENOM - 1) / beforeValue + 1;
+        if (lossUsedBps > LOSS_LIMIT_BPS) revert LossBudget();
+    }
+
+    // Leave a margin for pool fees, rounding and price impact; never relax swap minimums.
+    function effectiveDeviation() public view returns (int24) {
+        int24 cap = int24(uint24(maxSlippageBps / 2));
+        return maxTickDeviation < cap ? maxTickDeviation : cap;
+    }
+
     function setCurrentTokenId(uint256 newId) external onlySafe {
         if (newId == 0) revert InvalidParam();
         (,, address token0, address token1, int24 spacing, int24 tickLower, int24 tickUpper, uint128 liq,,,,) =
             INPM(NPM).positions(newId);
         if (
-            token0 != TOKEN0 || token1 != TOKEN1 || spacing != TICK_SPACING || liq == 0 || tickLower >= tickUpper
-                || (tickLower % TICK_SPACING) != 0 || (tickUpper % TICK_SPACING) != 0
+            token0 != TOKEN0 || token1 != TOKEN1 || spacing != TICK_SPACING || liq == 0
+                || tickUpper - tickLower < MIN_WIDTH || (tickLower % TICK_SPACING) != 0
+                || (tickUpper % TICK_SPACING) != 0
         ) revert ConfigMismatch();
         _requireCustody(newId);
         emit CurrentTokenIdSet(currentTokenId, newId);
@@ -314,7 +339,7 @@ contract AeroRebalancer is ReentrancyGuard {
         _checkTwapAndOutOfRange(ctx);
         if (STAKED && _inPenaltyWindow(ctx.tokenId)) revert PenaltyWindow();
         _computeNewTicks(ctx);
-        _checkAllowances();
+        if (!_allowancesClear()) revert StaleApproval();
 
         ctx.valueBefore = _snapshotValue(ctx, ctx.oldLiquidity);
         ctx.idle0 = _safeBalance(TOKEN0);
@@ -373,6 +398,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
         // 6) post-state invariants
         _enforcePostInvariants(ctx);
+        _chargeLoss(ctx.valueBefore, ctx.valueAfter);
 
         emit CurrentTokenIdSet(ctx.tokenId, ctx.newTokenId);
         currentTokenId = ctx.newTokenId;
@@ -423,7 +449,7 @@ contract AeroRebalancer is ReentrancyGuard {
         // TWAP sanity vs spot
         ctx.twapTick = OracleLibrary.consult(POOL, twapWindow);
         int24 dev = ctx.currentTick > ctx.twapTick ? ctx.currentTick - ctx.twapTick : ctx.twapTick - ctx.currentTick;
-        if (dev > maxTickDeviation) revert TwapDeviation();
+        if (dev > effectiveDeviation()) revert TwapDeviation();
         if (!_confirmedExit(ctx.currentTick, ctx.twapTick, ctx.oldLower, ctx.oldUpper)) revert UnconfirmedExit();
         ctx.twapSqrtX96 = TickMath.getSqrtRatioAtTick(ctx.twapTick);
     }
@@ -638,7 +664,7 @@ contract AeroRebalancer is ReentrancyGuard {
         (, int24 finalTick,,,,) = ICLPool(POOL).slot0();
         if (!(finalTick >= mintedLower && finalTick < mintedUpper)) revert NotInRange();
 
-        _checkAllowances();
+        if (!_allowancesClear()) revert StaleApproval();
 
         // pre-existing idle Safe balances must be untouched
         uint256 bal0 = _safeBalance(TOKEN0);
@@ -649,15 +675,14 @@ contract AeroRebalancer is ReentrancyGuard {
         ctx.valueAfter = _valueAtNewRange(ctx, mintedLiquidity, bal0 - ctx.idle0, bal1 - ctx.idle1);
         uint256 floor = ctx.valueBefore * (BPS_DENOM - maxRebalanceLossBps) / BPS_DENOM;
         if (ctx.valueAfter < floor) revert ValueFloor();
+        if (_valueAtNewRange(ctx, mintedLiquidity, 0, 0) * 100 < ctx.valueBefore * 95) revert Underinvested();
     }
 
-    function _checkAllowances() internal view {
+    function _allowancesClear() internal view returns (bool) {
         // no leftover approvals to router or NPM for either token
-        if (
-            IERC20Minimal(TOKEN0).allowance(SAFE, NPM) != 0 || IERC20Minimal(TOKEN1).allowance(SAFE, NPM) != 0
+        return !(IERC20Minimal(TOKEN0).allowance(SAFE, NPM) != 0 || IERC20Minimal(TOKEN1).allowance(SAFE, NPM) != 0
                 || IERC20Minimal(TOKEN0).allowance(SAFE, SWAP_ROUTER) != 0
-                || IERC20Minimal(TOKEN1).allowance(SAFE, SWAP_ROUTER) != 0
-        ) revert StaleApproval();
+                || IERC20Minimal(TOKEN1).allowance(SAFE, SWAP_ROUTER) != 0);
     }
 
     function _withdrawAmountMin(RebalanceCtx memory ctx, bool amount0) internal view returns (uint256) {
@@ -738,6 +763,10 @@ contract AeroRebalancer is ReentrancyGuard {
             r.reason = ModuleDisabled.selector;
             return r;
         }
+        if (lossUsedBps >= LOSS_LIMIT_BPS) {
+            r.reason = LossBudget.selector;
+            return r;
+        }
         if (block.timestamp < nextRebalanceAt) {
             r.reason = Cooldown.selector;
             return r;
@@ -759,7 +788,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
         r.twapTick = OracleLibrary.consult(POOL, twapWindow);
         int24 dev = currentTick > r.twapTick ? currentTick - r.twapTick : r.twapTick - currentTick;
-        if (dev > maxTickDeviation) {
+        if (dev > effectiveDeviation()) {
             r.reason = TwapDeviation.selector;
             return r;
         }
@@ -811,6 +840,10 @@ contract AeroRebalancer is ReentrancyGuard {
         uint160 mintSqrtX96 = _clampSqrtToRange(sqrtPriceX96, ctx.newSqrtA, ctx.newSqrtB);
         if (LiquidityAmounts.getLiquidityForAmounts(mintSqrtX96, ctx.newSqrtA, ctx.newSqrtB, sim0, sim1) == 0) {
             r.reason = InvalidParam.selector;
+            return r;
+        }
+        if (!_allowancesClear()) {
+            r.reason = StaleApproval.selector;
             return r;
         }
         r.canRebalance = true;

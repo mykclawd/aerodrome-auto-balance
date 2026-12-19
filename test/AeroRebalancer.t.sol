@@ -568,10 +568,10 @@ contract AeroRebalancerTest is Test {
         ctx.valueBefore = 1_000;
     }
 
-    function test_enforcePostInvariants_countsRebalanceDustInValueAfter() public {
+    function test_enforcePostInvariants_rejectsDustOnly() public {
         (AeroRebalancerHarness harness, AeroRebalancer.RebalanceCtx memory ctx) = _postInvariantFixture(1_000);
-        uint256 valueAfter = harness.exposedEnforcePostInvariants(ctx);
-        assertGe(valueAfter, 990, "rebalance dust should satisfy value floor");
+        vm.expectRevert(AeroRebalancer.Underinvested.selector);
+        harness.exposedEnforcePostInvariants(ctx);
     }
 
     function test_enforcePostInvariants_doesNotCountIdleBalancesInValueAfter() public {
@@ -586,6 +586,22 @@ contract AeroRebalancerTest is Test {
         ctx.idle1 = 1_001;
         vm.expectRevert(AeroRebalancer.IdleBalanceSpent.selector);
         harness.exposedEnforcePostInvariants(ctx);
+    }
+
+    function test_budgetPersistsUntilSafeReset() public {
+        (AeroRebalancerHarness h,) = _postInvariantFixture(1000);
+        h.charge(10000, 9940);
+        h.charge(10000, 10010);
+        vm.expectRevert(AeroRebalancer.LossBudget.selector);
+        h.charge(10000, 9959);
+        h.charge(10000, 9960);
+        assertEq(h.lossUsedBps(), 100);
+        vm.expectRevert();
+        h.resetLossBudget();
+        address owner = h.SAFE();
+        vm.prank(owner);
+        h.resetLossBudget();
+        assertEq(h.lossUsedBps(), 0);
     }
 
     function test_waitForConfirmedExit() public {
@@ -613,6 +629,8 @@ contract AeroRebalancerTest is Test {
         assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
 
         vm.roll(block.number + 150);
+        vm.mockCall(token0, abi.encodeWithSelector(IERC20Minimal.allowance.selector), abi.encode(uint256(0)));
+        vm.mockCall(token1, abi.encodeWithSelector(IERC20Minimal.allowance.selector), abi.encode(uint256(0)));
         assertTrue(mod.previewRebalance().reason != AeroRebalancer.PenaltyWindow.selector, "window elapsed");
     }
 
@@ -726,6 +744,10 @@ contract AeroRebalancerTest is Test {
 }
 
 contract AeroRebalancerHarness is AeroRebalancer {
+    function charge(uint256 a, uint256 b) external {
+        _chargeLoss(a, b);
+    }
+
     constructor(ConstructorParams memory p) AeroRebalancer(p) {}
 
     function exposedMintNewPosition(RebalanceCtx memory ctx, uint256 deadline) external returns (uint256) {

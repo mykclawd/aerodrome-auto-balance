@@ -9,7 +9,7 @@ Each deployment picks one immutable reward mode:
 
 One-leg swaps go through the Slipstream `SwapRouter` of the same factory as the pool (`exactInputSingle`), approved for the exact input and reset to zero afterwards. Only the tokens the tracked position releases are redeployed; WETH/cbBTC already sitting in the Safe is never swept.
 
-The bundled deploy script targets the **Base mainnet Aero WETH/cbBTC** Slipstream **tick-spacing-1** pool `0xeC3c…74C2`, with gauge, position manager, and router addresses from [`dromos-labs/metadex-slipstream-public`](https://github.com/dromos-labs/metadex-slipstream-public/blob/main/deployment-addresses/cl-base.json). The constructor re-verifies that the pool, position manager, router, and gauge all belong to the same factory.
+The bundled deploy script targets the **Base mainnet Aero WETH/cbBTC** Slipstream **tick-spacing-1** pool `0xeC3c…74C2`, with gauge, position manager, and router addresses from [`dromos-labs/metadex-slipstream-public`](https://github.com/dromos-labs/metadex-slipstream-public/blob/main/deployment-addresses/cl-base.json). The constructor cross-checks reported factory and gauge links. Verify the deployment addresses independently: a factory getter is not proof of provenance.
 
 The legacy Aerodrome (pre-Oct-2026) version is preserved at tag `v1-aerodrome-legacy`; see [`CHANGES-v2.md`](CHANGES-v2.md).
 
@@ -130,7 +130,7 @@ After deployment, **Safe owners** must:
    - liquidity is non-zero;
    - in `aero` mode the NFT is **staked in the gauge** for this Safe (`NotStaked` otherwise); in `fees` mode the Safe owns the NFT (`NotOwned` otherwise).
 
-Liquidity withdrawals and swaps are executed **through the Safe** via `execTransactionFromModuleReturnData`; the Safe must hold approvals as required by NPM, router, and gauge flows for your setup.
+Liquidity withdrawals and swaps are executed **through the Safe** via `execTransactionFromModuleReturnData`; start with zero WETH and cbBTC allowances to both the NPM and router. The module manages approvals during the transaction.
 
 ### Optional configuration (Safe-only calls)
 
@@ -159,3 +159,11 @@ Add remappings that match this repo’s `foundry.toml` (paths under `lib/aerodro
 ## License
 
 SPDX-License-Identifier: MIT (see contract headers).
+
+## Operating limits after audit 1322
+
+Use widths of at least 100 ticks (about 1% total at spacing 1). This excludes three-tick strategies. The deployment uses 600 seconds for TWAP and cooldown, a 20-tick deviation gate and 50 bps slippage. Effective deviation cannot exceed half the numerical slippage setting in ticks. Fees and impact can still cause a revert. Simulate from the keeper before sending; preview is not an execution guarantee.
+
+The new NFT alone must hold at least 95% of the protected starting value at TWAP. A transaction that would leave more behind without offsetting gains reverts. Reduce position size or widen the range if this persists.
+
+Monitor lossUsedBps. Each positive measured loss rounds up to a whole basis point; gains do not refund it. At 100 bps total the module stops. A call exceeding the remainder reverts even before the counter reaches 100. Only the Safe can call resetLossBudget() after reviewing performance. This is a sum of per-call loss rates, not a portfolio drawdown limit. It excludes gas, time out of range and market moves between transactions.

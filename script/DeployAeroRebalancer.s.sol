@@ -31,6 +31,7 @@ contract DeployAeroRebalancer is Script {
 
     function _run(address[] memory initialKeepers) internal returns (AeroRebalancer module) {
         address safe = vm.envAddress("SAFE_ADDRESS");
+        require(block.chainid == 8453 && safe.code.length > 0, "Base Safe required");
         string memory mode = vm.envOr("REWARD_MODE", string("aero"));
         bool staked;
         if (keccak256(bytes(mode)) == keccak256("aero")) staked = true;
@@ -46,7 +47,7 @@ contract DeployAeroRebalancer is Script {
             stakeInGauge: staked,
             initialKeepers: initialKeepers,
             twapWindow: 600, // 10 min
-            maxTickDeviation: 50, // ~0.5% spot vs TWAP
+            maxTickDeviation: 20, // ~0.2% spot vs TWAP
             maxSlippageBps: 50, // 0.5% on swap / mint / withdraw mins
             maxRebalanceLossBps: 100 // 1% total-value floor
         });
