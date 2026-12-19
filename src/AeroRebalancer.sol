@@ -387,6 +387,20 @@ contract AeroRebalancer is ReentrancyGuard {
         // 3) one-leg swap to balance, if needed
         _balanceAndSwap(ctx, deadline);
 
+        // A large swap can change the mix required by the original target.
+        // Recenter at the observed tick, but never relax the oracle or width guards.
+        if (ctx.swapIn != 0) {
+            (, int24 afterTick,,,,) = ICLPool(POOL).slot0();
+            int24 distance = afterTick > ctx.twapTick ? afterTick - ctx.twapTick : ctx.twapTick - afterTick;
+            if (distance > effectiveDeviation()) revert TwapDeviation();
+            if (afterTick != ctx.currentTick) {
+                int24 entryTick = ctx.currentTick;
+                ctx.currentTick = afterTick;
+                _computeNewTicks(ctx);
+                ctx.currentTick = entryTick; // retain the entry tick for the event
+            }
+        }
+
         // 4) mint new position; NPM refunds dust to the Safe
         ctx.newTokenId = _mintNewPosition(ctx, deadline);
 

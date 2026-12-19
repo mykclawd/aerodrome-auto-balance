@@ -43,3 +43,9 @@ See the "Audit log" section below (appended as each onedollaraudit.com report is
 - The loss floor protects the greater of the principal estimate and actual proceeds including fees. Unused dust stays idle in the Safe.
 - Start with zero allowances for both tokens to the router and position manager. Revoke existing allowances separately; the module rejects rather than overwrites them.
 - Before enabling, check oracle coverage, Safe NFT support, gauge status and keeper permissions. Pause before disabling; review or revoke keepers before re-enabling. A changed gauge requires a replacement module. The Safe must retain a manual exit path.
+
+## Audit 1322 and 1324 follow-up
+
+- Added the Safe-reset cumulative loss budget, minimum 100-tick width, tighter deviation gate and 95% reinvestment floor. The preview checks allowances and budget exhaustion but is not a full simulation.
+- Audit 1324 identified price impact from our own swap. At Base block 72595553, staked 100 WETH and 3.3 cbBTC fixtures each failed at both 100 and 200 ticks. After the swap, recheck the observed tick against TWAP and recenter before minting. The event retains the entry tick. The preview estimates the pre-swap range; use a full keeper simulation for execution.
+- All four regression cases passed with the change. Larger trades and thinner markets can still revert. Do not retry a failed simulation blindly or relax the 95% floor. The pinned tests need an archive-capable Base provider.

@@ -222,4 +222,38 @@ contract AeroRebalancerForkTest is Test {
             })
         );
     }
+
+    // Pinned regression for audit 1324: both directions reverted Underinvested before recentering.
+    function _size(int24 width, bool sellWeth, uint256 units) internal {
+        vm.skip(!forkAvailable);
+        vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
+        safe = new MinimalSafe();
+        vm.skip(!forkAvailable);
+        AeroRebalancer mod = _deploy(true);
+        int24 lower = sellWeth ? int24(100) : -100 - width;
+        (uint256 oldId,,) = _mint(lower, lower + width, sellWeth ? units * 1e18 : 0, sellWeth ? 0 : units * 3300000);
+        _stake(oldId);
+        vm.prank(address(safe));
+        mod.setCurrentTokenId(oldId);
+        vm.roll(block.number + 200);
+        vm.prank(keeper);
+        AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
+        _assertCentered(mod, ctx, width);
+    }
+
+    function test_size_100_true_100() public {
+        _size(100, true, 100);
+    }
+
+    function test_size_100_false_100() public {
+        _size(100, false, 100);
+    }
+
+    function test_size_200_true_100() public {
+        _size(200, true, 100);
+    }
+
+    function test_size_200_false_100() public {
+        _size(200, false, 100);
+    }
 }
