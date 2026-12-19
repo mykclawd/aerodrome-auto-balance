@@ -49,6 +49,11 @@ contract MockPool {
         slpcX128 = new uint160[](2);
     }
 
+    /// @dev The mock pool doubles as its own factory.
+    function getPool(address, address, int24) external view returns (address) {
+        return address(this);
+    }
+
     function increaseObservationCardinalityNext(uint16 next) external {
         observationCardinality = next;
     }

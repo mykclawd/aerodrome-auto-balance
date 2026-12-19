@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Test} from "forge-std/Test.sol";
+import {AeroRebalancer} from "../src/AeroRebalancer.sol";
+import {MinimalSafe} from "./mocks/MinimalSafe.sol";
+
+import {ICLPool} from "../src/interfaces/ICLPool.sol";
+import {ICLGauge} from "../src/interfaces/ICLGauge.sol";
+import {INonfungiblePositionManager as INPM} from "../src/interfaces/INonfungiblePositionManager.sol";
+import {IERC20Minimal} from "../src/interfaces/IERC20Minimal.sol";
+
+/// @notice End-to-end fork tests against the Aero (aero.xyz) WETH/cbBTC Slipstream pool on Base mainnet.
+///         Skips gracefully if BASE_RPC_URL is unset or the fork cannot be created.
+contract AeroRebalancerForkTest is Test {
+    // Base mainnet — Aero Slipstream (dromos-labs/metadex-slipstream-public deployment-addresses/cl-base.json)
+    address internal constant POOL = 0xeC3c3755b9DED4a2960ef50C9b48C1694CE274C2;
+    address internal constant GAUGE = 0xAbb3fb6659e05847631896cB87A6D1b8bc0c6D8C;
+    address internal constant NPM = 0x4857DB576eE0e45F10525eC59527BfD10beeC60b;
+    address internal constant SWAP_ROUTER = 0x9Ee35Bf1bd69a03c6F0393582030fCe8Bb93D418;
+    // token0 = WETH, token1 = cbBTC
+    address internal constant WETH = 0x4200000000000000000000000000000000000006;
+    address internal constant CBBTC = 0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf;
+    int24 internal constant TICK_SPACING = 1;
+
+    MinimalSafe internal safe;
+    address internal keeper = address(0xBEEF1);
+    bool internal forkAvailable;
+
+    function setUp() public {
+        string memory rpc = vm.envOr("BASE_RPC_URL", string(""));
+        if (bytes(rpc).length == 0) return;
+        try vm.createSelectFork(rpc) returns (uint256) {
+            forkAvailable = true;
+        } catch {
+            return;
+        }
+        safe = new MinimalSafe();
+    }
+
+    function _deploy(bool staked) internal returns (AeroRebalancer mod) {
+        address[] memory initialKeepers = new address[](1);
+        initialKeepers[0] = keeper;
+        mod = new AeroRebalancer(
+            AeroRebalancer.ConstructorParams({
+                safe: address(safe),
+                pool: POOL,
+                gauge: staked ? GAUGE : address(0),
+                npm: NPM,
+                swapRouter: SWAP_ROUTER,
+                stakeInGauge: staked,
+                initialKeepers: initialKeepers,
+                twapWindow: 60,
+                maxTickDeviation: 200,
+                maxSlippageBps: 200,
+                maxRebalanceLossBps: 300
+            })
+        );
+        safe.enableModule(address(mod));
+    }
+
+    function _mint(int24 lowerOffset, int24 upperOffset, uint256 fundWeth, uint256 fundCbBTC)
+        internal
+        returns (uint256 tokenId, int24 lower, int24 upper)
+    {
+        uint256 w0 = IERC20Minimal(WETH).balanceOf(address(safe));
+        uint256 c0 = IERC20Minimal(CBBTC).balanceOf(address(safe));
+        deal(WETH, address(safe), w0 + fundWeth, false);
+        deal(CBBTC, address(safe), c0 + fundCbBTC, false);
+
+        (, int24 currentTick,,,,) = ICLPool(POOL).slot0();
+        lower = currentTick + lowerOffset;
+        upper = currentTick + upperOffset;
+
+        safe.execAsSafe(WETH, abi.encodeCall(IERC20Minimal.approve, (NPM, fundWeth)));
+        safe.execAsSafe(CBBTC, abi.encodeCall(IERC20Minimal.approve, (NPM, fundCbBTC)));
+        bytes memory ret = safe.execAsSafe(
+            NPM,
+            abi.encodeCall(
+                INPM.mint,
+                (INPM.MintParams({
+                        token0: WETH,
+                        token1: CBBTC,
+                        tickSpacing: TICK_SPACING,
+                        tickLower: lower,
+                        tickUpper: upper,
+                        amount0Desired: fundWeth,
+                        amount1Desired: fundCbBTC,
+                        amount0Min: 0,
+                        amount1Min: 0,
+                        recipient: address(safe),
+                        deadline: block.timestamp,
+                        sqrtPriceX96: 0
+                    }))
+            )
+        );
+        (tokenId,,,) = abi.decode(ret, (uint256, uint128, uint256, uint256));
+        safe.execAsSafe(WETH, abi.encodeCall(IERC20Minimal.approve, (NPM, 0)));
+        safe.execAsSafe(CBBTC, abi.encodeCall(IERC20Minimal.approve, (NPM, 0)));
+    }
+
+    function _stake(uint256 tokenId) internal {
+        safe.execAsSafe(NPM, abi.encodeCall(INPM.approve, (GAUGE, tokenId)));
+        safe.execAsSafe(GAUGE, abi.encodeCall(ICLGauge.deposit, (tokenId)));
+    }
+
+    function _assertCentered(AeroRebalancer mod, AeroRebalancer.RebalanceCtx memory ctx, int24 width) internal view {
+        assertEq(ctx.newTokenId, mod.currentTokenId(), "module tracks new tokenId");
+        (, int24 tick,,,,) = ICLPool(POOL).slot0();
+        (,,,,, int24 newLower, int24 newUpper, uint128 newLiq,,,,) = INPM(NPM).positions(ctx.newTokenId);
+        assertTrue(tick >= newLower && tick < newUpper, "new range contains tick");
+        assertGt(uint256(newLiq), 0, "liquidity");
+        assertEq(int256(newUpper - newLower), int256(width), "width preserved");
+        assertEq(IERC20Minimal(WETH).allowance(address(safe), NPM), 0);
+        assertEq(IERC20Minimal(CBBTC).allowance(address(safe), NPM), 0);
+        assertEq(IERC20Minimal(WETH).allowance(address(safe), SWAP_ROUTER), 0);
+        assertEq(IERC20Minimal(CBBTC).allowance(address(safe), SWAP_ROUTER), 0);
+        assertGe(ctx.valueAfter, ctx.valueBefore * 9700 / 10_000, "value floor");
+    }
+
+    function test_fork_staked_rebalance_priceAboveOldRange() public {
+        if (!forkAvailable) return;
+        AeroRebalancer mod = _deploy(true);
+        (uint256 oldId, int24 lo, int24 hi) = _mint(-300, -100, 0, 2e6);
+        _stake(oldId);
+        vm.prank(address(safe));
+        mod.setCurrentTokenId(oldId);
+
+        vm.roll(block.number + 200); // past the gauge's early-unstake penalty window
+        vm.prank(keeper);
+        AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
+
+        assertGt(ctx.swapIn, 0, "swap in");
+        assertTrue(ICLGauge(GAUGE).stakedContains(address(safe), ctx.newTokenId), "new staked");
+        assertFalse(ICLGauge(GAUGE).stakedContains(address(safe), oldId), "old unstaked");
+        _assertCentered(mod, ctx, hi - lo);
+    }
+
+    function test_fork_staked_rebalance_priceBelowOldRange() public {
+        if (!forkAvailable) return;
+        AeroRebalancer mod = _deploy(true);
+        (uint256 oldId, int24 lo, int24 hi) = _mint(100, 300, 5e17, 0);
+        _stake(oldId);
+        vm.prank(address(safe));
+        mod.setCurrentTokenId(oldId);
+
+        vm.roll(block.number + 200);
+        vm.prank(keeper);
+        AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
+
+        assertGt(ctx.swapIn, 0, "swap in");
+        assertTrue(ICLGauge(GAUGE).stakedContains(address(safe), ctx.newTokenId), "new staked");
+        _assertCentered(mod, ctx, hi - lo);
+    }
+
+    function test_fork_staked_revertsInsidePenaltyWindow() public {
+        if (!forkAvailable) return;
+        AeroRebalancer mod = _deploy(true);
+        (uint256 oldId,,) = _mint(-300, -100, 0, 2e6);
+        _stake(oldId);
+        vm.prank(address(safe));
+        mod.setCurrentTokenId(oldId);
+
+        AeroRebalancer.PreviewResult memory r = mod.previewRebalance();
+        assertEq(r.reason, AeroRebalancer.PenaltyWindow.selector, "preview penalty");
+        vm.prank(keeper);
+        vm.expectRevert(AeroRebalancer.PenaltyWindow.selector);
+        mod.rebalance(block.timestamp + 5 minutes);
+    }
+
+    function test_fork_fees_rebalance_keepsNftInSafe_andIgnoresIdleBalances() public {
+        if (!forkAvailable) return;
+        AeroRebalancer mod = _deploy(false);
+        (uint256 oldId, int24 lo, int24 hi) = _mint(100, 300, 5e17, 0);
+        vm.prank(address(safe));
+        mod.setCurrentTokenId(oldId);
+
+        // idle balances that must not be swept into the new position
+        deal(WETH, address(safe), 3e18, false);
+        deal(CBBTC, address(safe), 1e8, false);
+
+        vm.prank(keeper);
+        AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
+
+        assertEq(INPM(NPM).ownerOf(ctx.newTokenId), address(safe), "nft in safe");
+        assertGe(IERC20Minimal(WETH).balanceOf(address(safe)), 3e18, "idle WETH untouched");
+        assertGe(IERC20Minimal(CBBTC).balanceOf(address(safe)), 1e8, "idle cbBTC untouched");
+        _assertCentered(mod, ctx, hi - lo);
+    }
+
+    function test_fork_revertsWhenInRange() public {
+        if (!forkAvailable) return;
+        AeroRebalancer mod = _deploy(true);
+        (uint256 oldId,,) = _mint(-300, 300, 5e17, 2e6);
+        _stake(oldId);
+        vm.prank(address(safe));
+        mod.setCurrentTokenId(oldId);
+        vm.roll(block.number + 200);
+        vm.prank(keeper);
+        vm.expectRevert(AeroRebalancer.InRange.selector);
+        mod.rebalance(block.timestamp + 5 minutes);
+    }
+
+    function test_fork_constructor_rejectsGaugeInFeeMode() public {
+        if (!forkAvailable) return;
+        address[] memory none = new address[](0);
+        vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
+        new AeroRebalancer(
+            AeroRebalancer.ConstructorParams({
+                safe: address(safe),
+                pool: POOL,
+                gauge: GAUGE,
+                npm: NPM,
+                swapRouter: SWAP_ROUTER,
+                stakeInGauge: false,
+                initialKeepers: none,
+                twapWindow: 60,
+                maxTickDeviation: 200,
+                maxSlippageBps: 200,
+                maxRebalanceLossBps: 300
+            })
+        );
+    }
+}

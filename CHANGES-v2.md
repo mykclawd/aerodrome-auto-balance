@@ -1,0 +1,37 @@
+# v2 changes: Aerodrome → Aero (aero.xyz)
+
+Legacy contract: tag `v1-aerodrome-legacy` (`src/AerodromeRebalancer.sol`). v2 contract: `src/AeroRebalancer.sol`.
+
+## Integration changes
+
+- **New target deployment.** WETH/cbBTC pool `0xeC3c3755…74C2` (tick spacing 1, dynamic fee), CLFactory `0x9CB22058…7a76`,
+  NonfungiblePositionManager `0x4857DB57…C60b`, CLGauge `0xAbb3fb66…6D8C`, SwapRouter `0x9Ee35Bf1…D418`.
+- **Swap path.** Universal Router + hard-coded legacy factory flags (`AERODROME_CL_FACTORY_2/3`) replaced by the
+  Slipstream `SwapRouter.exactInputSingle` of the pool's own factory, with an exact-amount approval reset to zero.
+- **Same-factory verification.** Constructor checks `factory.getPool(token0, token1, tickSpacing) == pool`,
+  `npm.factory() == pool.factory()`, `swapRouter.factory() == pool.factory()`, and in AERO mode
+  `pool.gauge() == gauge`, `gauge.pool() == pool`, `gauge.nft() == npm`.
+- **Two reward modes (immutable `STAKED`).** `aero` stakes the NFT in the gauge; `fees` keeps it in the Safe and
+  compounds collected swap fees. Fee mode rejects a non-zero gauge.
+
+## Safety changes
+
+- **Early-unstake penalty guard.** The new gauge forfeits accrued AERO when a position is withdrawn within
+  `minStakeBlocks` of deposit (150 blocks, 100% penalty on Base at time of writing). `rebalance` reverts
+  `PenaltyWindow` inside that window; `previewRebalance` reports it.
+- **Idle Safe balances are no longer swept.** v1 redeployed the Safe's entire WETH/cbBTC balance on every rebalance.
+  v2 snapshots balances first, redeploys only what the position released, and reverts `IdleBalanceSpent` if the
+  Safe ends with less of either token than it started with. The value floor counts only this rebalance's dust.
+- **Custody check on every rebalance** (staked for the Safe, or owned by the Safe), not only in `setCurrentTokenId`.
+- **Module-enabled check moved to the top of `rebalance`** (`ModuleDisabled`), and `previewRebalance` reports it.
+- **Swap output check.** Reverts if the router spent more than `amountIn` or delivered less than `minOut`.
+- **Distinct `NotKeeper` error** for unauthorized `rebalance` callers.
+- **Minimum TWAP window of 60 s** (was any non-zero value).
+- **New-range tick bounds** checked against `TickMath.MIN_TICK`/`MAX_TICK`.
+- **Stricter approve return decoding** (`ret.length == 32`).
+
+## Audit loop
+
+See the "Audit log" section below (appended as each onedollaraudit.com report is triaged).
+
+## Audit log

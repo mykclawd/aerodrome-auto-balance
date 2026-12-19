@@ -1,10 +1,17 @@
-# Aerodrome Auto-Balance
+# Aero Auto-Balance
 
-`AerodromeRebalancer` is a [**Gnosis Safe module**](https://docs.safe.global/advanced/smart-account-modules) for **Base**. It centers an **Aerodrome SlipStream** concentrated liquidity position on the pool's current tick by withdrawing liquidity, swapping as needed, minting a new position with the **same tick width**, and enforcing TWAP deviation, slippage, deadline, and LP-principal value-floor checks. `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers; configuring the Safe, enabling the module, and setting strategy parameters stays with Safe owners.
+`AeroRebalancer` is a [**Gnosis Safe module**](https://docs.safe.global/advanced/smart-account-modules) for **Base**. It centers an **Aero (aero.xyz) Slipstream** concentrated-liquidity position on the pool's current tick by withdrawing liquidity, swapping as needed, minting a new position with the **same tick width**, and enforcing TWAP-deviation, slippage, deadline, idle-balance, and LP-principal value-floor checks. `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers; configuring the Safe, enabling the module, and setting strategy parameters stays with Safe owners.
 
-For the bundled tick-spacing-10 deployment target, one-leg rebalance swaps route through Aerodrome's Universal Router using the pool-family selector for the WETH/cbBTC factory. The module transfers the exact input amount to the router for each swap, avoiding Permit2 and leaving no persistent Safe token approvals behind.
+Each deployment picks one immutable reward mode:
 
-The bundled deploy script targets the **Base mainnet WETH/cbBTC** SlipStream **tick-spacing-10** pool and its gauge/router addresses wired in [`script/DeployAerodromeRebalancer.s.sol`](script/DeployAerodromeRebalancer.s.sol).
+- **`aero`** (`stakeInGauge = true`): the position NFT is staked in the pool's CLGauge and earns AERO. The module refuses to unstake inside the gauge's early-unstake penalty window (currently 150 blocks with a 100% penalty on accrued AERO) and reports `PenaltyWindow` from `previewRebalance()`.
+- **`fees`** (`stakeInGauge = false`): the NFT stays in the Safe and earns swap fees; collected fees are compounded into the new position.
+
+One-leg swaps go through the Slipstream `SwapRouter` of the same factory as the pool (`exactInputSingle`), approved for the exact input and reset to zero afterwards. Only the tokens the tracked position releases are redeployed; WETH/cbBTC already sitting in the Safe is never swept.
+
+The bundled deploy script targets the **Base mainnet Aero WETH/cbBTC** Slipstream **tick-spacing-1** pool `0xeC3c…74C2`, with gauge, position manager, and router addresses from [`dromos-labs/metadex-slipstream-public`](https://github.com/dromos-labs/metadex-slipstream-public/blob/main/deployment-addresses/cl-base.json). The constructor re-verifies that the pool, position manager, router, and gauge all belong to the same factory.
+
+The legacy Aerodrome (pre-Oct-2026) version is preserved at tag `v1-aerodrome-legacy`; see [`CHANGES-v2.md`](CHANGES-v2.md).
 
 ## Prerequisites
 
@@ -40,8 +47,9 @@ cp .env.example .env
 |----------|---------|
 | `BASE_RPC_URL` | Base RPC (e.g. `https://mainnet.base.org` or your provider) |
 | `BASESCAN_API_KEY` | Optional—verification / explorer tooling if you use it |
-| `SAFE_ADDRESS` | The Gnosis Safe that will own positions and enable this module; read by [`DeployAerodromeRebalancer.s.sol`](script/DeployAerodromeRebalancer.s.sol) via `vm.envAddress` |
+| `SAFE_ADDRESS` | The Gnosis Safe that will own positions and enable this module; read by [`DeployAeroRebalancer.s.sol`](script/DeployAeroRebalancer.s.sol) via `vm.envAddress` |
 | `KEEPER_ADDRESSES` | Optional comma-separated keeper addresses to allowlist at deployment |
+| `REWARD_MODE` | Optional `aero` (default, stake in gauge) or `fees` (unstaked, earn swap fees) |
 
 Never commit `.env`. With Foundry’s default behavior, **`forge script` loads `.env` from the repo root** when present, so `SAFE_ADDRESS` and `BASE_RPC_URL` are picked up automatically for the commands below—you can still override with `export` or inline flags.
 
@@ -55,11 +63,11 @@ Unit tests (mocks, no RPC):
 forge test
 ```
 
-Fork tests ([`test/AerodromeRebalancer.fork.t.sol`](test/AerodromeRebalancer.fork.t.sol)) exercise Base mainnet state. They **skip** if `BASE_RPC_URL` is unset or the fork fails:
+Fork tests ([`test/AeroRebalancer.fork.t.sol`](test/AeroRebalancer.fork.t.sol)) exercise Base mainnet state. They **skip** if `BASE_RPC_URL` is unset or the fork fails:
 
 ```bash
 export BASE_RPC_URL=https://mainnet.base.org
-forge test --match-contract AerodromeRebalancerForkTest
+forge test --match-contract AeroRebalancerForkTest
 ```
 
 ## Deploy the module
@@ -79,7 +87,7 @@ Deployer **pays gas** and sends the contract creation transaction; the **module�
 **Simulate locally** (dry run—no transactions sent on-chain). No wallet flags are required; Forge estimates gas only.
 
 ```bash
-forge script script/DeployAerodromeRebalancer.s.sol:DeployAerodromeRebalancer \
+forge script script/DeployAeroRebalancer.s.sol:DeployAeroRebalancer \
   --rpc-url "$BASE_RPC_URL"
 ```
 
@@ -89,7 +97,7 @@ forge script script/DeployAerodromeRebalancer.s.sol:DeployAerodromeRebalancer \
 # Use a throwaway shell variable; never commit this line or add it to `.env`.
 DEPLOY_PK='<hex_private_key>'
 
-forge script script/DeployAerodromeRebalancer.s.sol:DeployAerodromeRebalancer \
+forge script script/DeployAeroRebalancer.s.sol:DeployAeroRebalancer \
   --rpc-url "$BASE_RPC_URL" \
   --broadcast \
   --verify \
@@ -99,7 +107,7 @@ forge script script/DeployAerodromeRebalancer.s.sol:DeployAerodromeRebalancer \
 To pass initial keepers as a direct script parameter instead of `KEEPER_ADDRESSES`, call the overloaded script entrypoint:
 
 ```bash
-forge script script/DeployAerodromeRebalancer.s.sol:DeployAerodromeRebalancer \
+forge script script/DeployAeroRebalancer.s.sol:DeployAeroRebalancer \
   --sig "run(address[])" \
   "[$KEEPER_1,$KEEPER_2]" \
   --rpc-url "$BASE_RPC_URL" \
@@ -116,17 +124,17 @@ On success, `forge script` prints the deployed contract address and writes run a
 
 After deployment, **Safe owners** must:
 
-1. **Enable the module** – e.g. `Safe.enableModule(<deployed AerodromeRebalancer address>)` via Safe UI or a transaction you craft.
-2. **Register the position NFT** – the module tracks one staked SlipStream NFT at a time. From the Safe, call `setCurrentTokenId(tokenId)` on the deployed contract. Preconditions on-chain enforce that:
+1. **Enable the module** – e.g. `Safe.enableModule(<deployed AeroRebalancer address>)` via Safe UI or a transaction you craft.
+2. **Register the position NFT** – the module tracks one Slipstream NFT at a time. From the Safe, call `setCurrentTokenId(tokenId)` on the deployed contract. Preconditions on-chain enforce that:
    - the NFT matches this pool’s `token0` / `token1` and tick spacing;
    - liquidity is non-zero;
-   - the NFT is **staked in the gauge** for this Safe (`NotStaked` reverts otherwise).
+   - in `aero` mode the NFT is **staked in the gauge** for this Safe (`NotStaked` otherwise); in `fees` mode the Safe owns the NFT (`NotOwned` otherwise).
 
 Liquidity withdrawals and swaps are executed **through the Safe** via `execTransactionFromModuleReturnData`; the Safe must hold approvals as required by NPM, router, and gauge flows for your setup.
 
 ### Optional configuration (Safe-only calls)
 
-Configurable via Safe-originated transactions on the module (see [`src/AerodromeRebalancer.sol`](src/AerodromeRebalancer.sol)):
+Configurable via Safe-originated transactions on the module (see [`src/AeroRebalancer.sol`](src/AeroRebalancer.sol)):
 
 - `setKeeper(keeper, allowed)` – allow bots or EOAs to call `rebalance(deadline)` (Safe can always call it). Initial keepers can also be configured at deploy time with `KEEPER_ADDRESSES`.
 - `setTwapWindow`, `setMaxTickDeviation`, `setMaxSlippageBps`, `setMaxRebalanceLossBps`
@@ -136,7 +144,7 @@ Anyone can call **`previewRebalance()`** view to see whether `rebalance(deadline
 
 ### Other pools / networks
 
-[`DeployAerodromeRebalancer.s.sol`](script/DeployAerodromeRebalancer.s.sol) is hard-coded for the Base WETH/cbBTC tick-spacing-10 pool, gauge, position manager, and Universal Router. Deploying against another SlipStream deployment requires deploying with your own constructor parameters (`pool`, `gauge`, `npm`, `swapRouter`, and risk parameters)—for example via a script you derive from that file or directly in Solidity. Always use a swap router from the same SlipStream deployment/factory as the target pool.
+[`DeployAeroRebalancer.s.sol`](script/DeployAeroRebalancer.s.sol) is hard-coded for the Base Aero WETH/cbBTC tick-spacing-1 pool, gauge, position manager, and SwapRouter. Deploying against another SlipStream deployment requires deploying with your own constructor parameters (`pool`, `gauge`, `npm`, `swapRouter`, and risk parameters)—for example via a script you derive from that file or directly in Solidity. The constructor rejects a router or position manager from a different factory than the pool.
 
 ## Using this codebase in another Foundry project
 
@@ -146,7 +154,7 @@ Treat it as a normal dependency:
 forge install <your-git-remote>/aerodrome-auto-balance --no-commit
 ```
 
-Add remappings that match this repo’s `foundry.toml` (paths under `lib/aerodrome-auto-balance/...` depend on the install path), then import `AerodromeRebalancer` from the installed `src` path.
+Add remappings that match this repo’s `foundry.toml` (paths under `lib/aerodrome-auto-balance/...` depend on the install path), then import `AeroRebalancer` from the installed `src` path.
 
 ## License
 

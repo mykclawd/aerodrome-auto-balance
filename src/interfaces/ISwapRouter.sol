@@ -14,5 +14,7 @@ interface ISwapRouter {
         uint160 sqrtPriceLimitX96;
     }
 
+    function factory() external view returns (address);
+
     function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
