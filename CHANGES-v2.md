@@ -35,3 +35,11 @@ Legacy contract: tag `v1-aerodrome-legacy` (`src/AerodromeRebalancer.sol`). v2 c
 See the "Audit log" section below (appended as each onedollaraudit.com report is triaged).
 
 ## Audit log
+
+## Audit 1321 follow-up
+
+- Each successful rebalance starts a cooldown of one configured TWAP window. This limits frequency, not cumulative losses. Monitor turnover and pause on unexpected activity.
+- Spot and TWAP must exit on the same side, and the replacement range must contain both. Expect delayed re-entry on short moves. The swap minimum uses the higher of the spot and TWAP quotes before slippage.
+- The loss floor protects the greater of the principal estimate and actual proceeds including fees. Unused dust stays idle in the Safe.
+- Start with zero allowances for both tokens to the router and position manager. Revoke existing allowances separately; the module rejects rather than overwrites them.
+- Before enabling, check oracle coverage, Safe NFT support, gauge status and keeper permissions. Pause before disabling; review or revoke keepers before re-enabling. A changed gauge requires a replacement module. The Safe must retain a manual exit path.

@@ -63,7 +63,7 @@ Unit tests (mocks, no RPC):
 forge test
 ```
 
-Fork tests ([`test/AeroRebalancer.fork.t.sol`](test/AeroRebalancer.fork.t.sol)) exercise Base mainnet state. They **skip** if `BASE_RPC_URL` is unset or the fork fails:
+Fork tests ([`test/AeroRebalancer.fork.t.sol`](test/AeroRebalancer.fork.t.sol)) exercise Base mainnet state. They **skip** if `BASE_RPC_URL` is unset. A configured but unavailable RPC fails the suite:
 
 ```bash
 export BASE_RPC_URL=https://mainnet.base.org

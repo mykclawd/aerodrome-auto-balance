@@ -11,7 +11,7 @@ import {INonfungiblePositionManager as INPM} from "../src/interfaces/INonfungibl
 import {IERC20Minimal} from "../src/interfaces/IERC20Minimal.sol";
 
 /// @notice End-to-end fork tests against the Aero (aero.xyz) WETH/cbBTC Slipstream pool on Base mainnet.
-///         Skips gracefully if BASE_RPC_URL is unset or the fork cannot be created.
+///         Skips only when BASE_RPC_URL is unset.
 contract AeroRebalancerForkTest is Test {
     // Base mainnet — Aero Slipstream (dromos-labs/metadex-slipstream-public deployment-addresses/cl-base.json)
     address internal constant POOL = 0xeC3c3755b9DED4a2960ef50C9b48C1694CE274C2;
@@ -30,11 +30,8 @@ contract AeroRebalancerForkTest is Test {
     function setUp() public {
         string memory rpc = vm.envOr("BASE_RPC_URL", string(""));
         if (bytes(rpc).length == 0) return;
-        try vm.createSelectFork(rpc) returns (uint256) {
-            forkAvailable = true;
-        } catch {
-            return;
-        }
+        vm.createSelectFork(rpc);
+        forkAvailable = true;
         safe = new MinimalSafe();
     }
 
@@ -119,7 +116,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_fork_staked_rebalance_priceAboveOldRange() public {
-        if (!forkAvailable) return;
+        vm.skip(!forkAvailable);
         AeroRebalancer mod = _deploy(true);
         (uint256 oldId, int24 lo, int24 hi) = _mint(-300, -100, 0, 2e6);
         _stake(oldId);
@@ -130,6 +127,10 @@ contract AeroRebalancerForkTest is Test {
         vm.prank(keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
 
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.Cooldown.selector);
+        vm.expectRevert(AeroRebalancer.Cooldown.selector);
+        vm.prank(keeper);
+        mod.rebalance(block.timestamp + 5 minutes);
         assertGt(ctx.swapIn, 0, "swap in");
         assertTrue(ICLGauge(GAUGE).stakedContains(address(safe), ctx.newTokenId), "new staked");
         assertFalse(ICLGauge(GAUGE).stakedContains(address(safe), oldId), "old unstaked");
@@ -137,7 +138,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_fork_staked_rebalance_priceBelowOldRange() public {
-        if (!forkAvailable) return;
+        vm.skip(!forkAvailable);
         AeroRebalancer mod = _deploy(true);
         (uint256 oldId, int24 lo, int24 hi) = _mint(100, 300, 5e17, 0);
         _stake(oldId);
@@ -154,7 +155,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_fork_staked_revertsInsidePenaltyWindow() public {
-        if (!forkAvailable) return;
+        vm.skip(!forkAvailable);
         AeroRebalancer mod = _deploy(true);
         (uint256 oldId,,) = _mint(-300, -100, 0, 2e6);
         _stake(oldId);
@@ -169,7 +170,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_fork_fees_rebalance_keepsNftInSafe_andIgnoresIdleBalances() public {
-        if (!forkAvailable) return;
+        vm.skip(!forkAvailable);
         AeroRebalancer mod = _deploy(false);
         (uint256 oldId, int24 lo, int24 hi) = _mint(100, 300, 5e17, 0);
         vm.prank(address(safe));
@@ -189,7 +190,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_fork_revertsWhenInRange() public {
-        if (!forkAvailable) return;
+        vm.skip(!forkAvailable);
         AeroRebalancer mod = _deploy(true);
         (uint256 oldId,,) = _mint(-300, 300, 5e17, 2e6);
         _stake(oldId);
@@ -202,7 +203,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_fork_constructor_rejectsGaugeInFeeMode() public {
-        if (!forkAvailable) return;
+        vm.skip(!forkAvailable);
         address[] memory none = new address[](0);
         vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
         new AeroRebalancer(

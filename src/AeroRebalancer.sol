@@ -63,6 +63,10 @@ contract AeroRebalancer is ReentrancyGuard {
     uint256 public currentTokenId;
     uint32 public twapWindow;
     int24 public maxTickDeviation;
+    error Cooldown();
+    error UnconfirmedExit();
+    uint256 public nextRebalanceAt;
+
     uint16 public maxSlippageBps;
     uint16 public maxRebalanceLossBps;
     bool public paused;
@@ -301,6 +305,8 @@ contract AeroRebalancer is ReentrancyGuard {
         if (deadline < block.timestamp) revert InvalidParam();
         if (!isModuleEnabled()) revert ModuleDisabled();
 
+        if (block.timestamp < nextRebalanceAt) revert Cooldown();
+        nextRebalanceAt = block.timestamp + twapWindow;
         ctx.tokenId = currentTokenId;
         if (ctx.tokenId == 0) revert TokenIdUnset();
 
@@ -308,6 +314,7 @@ contract AeroRebalancer is ReentrancyGuard {
         _checkTwapAndOutOfRange(ctx);
         if (STAKED && _inPenaltyWindow(ctx.tokenId)) revert PenaltyWindow();
         _computeNewTicks(ctx);
+        _checkAllowances();
 
         ctx.valueBefore = _snapshotValue(ctx, ctx.oldLiquidity);
         ctx.idle0 = _safeBalance(TOKEN0);
@@ -347,6 +354,10 @@ contract AeroRebalancer is ReentrancyGuard {
         // Only what the position released (principal + fees) is redeployed.
         ctx.amount0ToUse = _safeBalance(TOKEN0) - ctx.idle0;
         ctx.amount1ToUse = _safeBalance(TOKEN1) - ctx.idle1;
+
+        // Protect all proceeds including fees, without weakening the principal baseline.
+        uint256 released = ctx.amount1ToUse + _token0ToToken1(ctx.amount0ToUse, ctx.twapSqrtX96);
+        if (released > ctx.valueBefore) ctx.valueBefore = released;
 
         // 3) one-leg swap to balance, if needed
         _balanceAndSwap(ctx, deadline);
@@ -413,7 +424,12 @@ contract AeroRebalancer is ReentrancyGuard {
         ctx.twapTick = OracleLibrary.consult(POOL, twapWindow);
         int24 dev = ctx.currentTick > ctx.twapTick ? ctx.currentTick - ctx.twapTick : ctx.twapTick - ctx.currentTick;
         if (dev > maxTickDeviation) revert TwapDeviation();
+        if (!_confirmedExit(ctx.currentTick, ctx.twapTick, ctx.oldLower, ctx.oldUpper)) revert UnconfirmedExit();
         ctx.twapSqrtX96 = TickMath.getSqrtRatioAtTick(ctx.twapTick);
+    }
+
+    function _confirmedExit(int24 spot, int24 avg, int24 lower, int24 upper) internal pure returns (bool) {
+        return (spot < lower && avg < lower) || (spot >= upper && avg >= upper);
     }
 
     /// @dev Inherit width, recenter on `currentTick`. Aligns to TICK_SPACING grid.
@@ -422,6 +438,7 @@ contract AeroRebalancer is ReentrancyGuard {
         if (upper - lower != ctx.oldUpper - ctx.oldLower) revert WidthChanged();
         if (!(ctx.currentTick >= lower && ctx.currentTick < upper)) revert NotInRange();
         if (lower < TickMath.MIN_TICK || upper > TickMath.MAX_TICK) revert NotInRange();
+        if (ctx.twapTick < lower || ctx.twapTick >= upper) revert NotInRange();
         ctx.newLower = lower;
         ctx.newUpper = upper;
         ctx.newSqrtA = TickMath.getSqrtRatioAtTick(lower);
@@ -525,6 +542,9 @@ contract AeroRebalancer is ReentrancyGuard {
 
         uint256 expectedOut =
             zeroForOne ? _token0ToToken1(amountIn, ctx.twapSqrtX96) : _token1ToToken0(amountIn, ctx.twapSqrtX96);
+        uint256 spotOut =
+            zeroForOne ? _token0ToToken1(amountIn, ctx.sqrtPriceX96) : _token1ToToken0(amountIn, ctx.sqrtPriceX96);
+        if (spotOut > expectedOut) expectedOut = spotOut;
         if (expectedOut == 0) return;
         uint256 minOut = expectedOut * (BPS_DENOM - maxSlippageBps) / BPS_DENOM;
         if (minOut == 0) return;
@@ -618,12 +638,7 @@ contract AeroRebalancer is ReentrancyGuard {
         (, int24 finalTick,,,,) = ICLPool(POOL).slot0();
         if (!(finalTick >= mintedLower && finalTick < mintedUpper)) revert NotInRange();
 
-        // no leftover approvals to router or NPM for either token
-        if (
-            IERC20Minimal(TOKEN0).allowance(SAFE, NPM) != 0 || IERC20Minimal(TOKEN1).allowance(SAFE, NPM) != 0
-                || IERC20Minimal(TOKEN0).allowance(SAFE, SWAP_ROUTER) != 0
-                || IERC20Minimal(TOKEN1).allowance(SAFE, SWAP_ROUTER) != 0
-        ) revert StaleApproval();
+        _checkAllowances();
 
         // pre-existing idle Safe balances must be untouched
         uint256 bal0 = _safeBalance(TOKEN0);
@@ -634,6 +649,15 @@ contract AeroRebalancer is ReentrancyGuard {
         ctx.valueAfter = _valueAtNewRange(ctx, mintedLiquidity, bal0 - ctx.idle0, bal1 - ctx.idle1);
         uint256 floor = ctx.valueBefore * (BPS_DENOM - maxRebalanceLossBps) / BPS_DENOM;
         if (ctx.valueAfter < floor) revert ValueFloor();
+    }
+
+    function _checkAllowances() internal view {
+        // no leftover approvals to router or NPM for either token
+        if (
+            IERC20Minimal(TOKEN0).allowance(SAFE, NPM) != 0 || IERC20Minimal(TOKEN1).allowance(SAFE, NPM) != 0
+                || IERC20Minimal(TOKEN0).allowance(SAFE, SWAP_ROUTER) != 0
+                || IERC20Minimal(TOKEN1).allowance(SAFE, SWAP_ROUTER) != 0
+        ) revert StaleApproval();
     }
 
     function _withdrawAmountMin(RebalanceCtx memory ctx, bool amount0) internal view returns (uint256) {
@@ -714,6 +738,10 @@ contract AeroRebalancer is ReentrancyGuard {
             r.reason = ModuleDisabled.selector;
             return r;
         }
+        if (block.timestamp < nextRebalanceAt) {
+            r.reason = Cooldown.selector;
+            return r;
+        }
         uint256 tid = currentTokenId;
         if (tid == 0) {
             r.reason = TokenIdUnset.selector;
@@ -736,6 +764,10 @@ contract AeroRebalancer is ReentrancyGuard {
             return r;
         }
 
+        if (!_confirmedExit(currentTick, r.twapTick, oldLower, oldUpper)) {
+            r.reason = UnconfirmedExit.selector;
+            return r;
+        }
         if (STAKED && _inPenaltyWindow(tid)) {
             r.reason = PenaltyWindow.selector;
             return r;
@@ -743,7 +775,8 @@ contract AeroRebalancer is ReentrancyGuard {
 
         (r.newLower, r.newUpper) = _centeredRange(currentTick, oldUpper - oldLower);
         if (
-            !(currentTick >= r.newLower && currentTick < r.newUpper) || r.newLower < TickMath.MIN_TICK
+            r.twapTick < r.newLower || r.twapTick >= r.newUpper
+                || !(currentTick >= r.newLower && currentTick < r.newUpper) || r.newLower < TickMath.MIN_TICK
                 || r.newUpper > TickMath.MAX_TICK
         ) {
             r.reason = NotInRange.selector;

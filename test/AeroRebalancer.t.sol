@@ -588,6 +588,18 @@ contract AeroRebalancerTest is Test {
         harness.exposedEnforcePostInvariants(ctx);
     }
 
+    function test_waitForConfirmedExit() public {
+        _setValidPosition(1, -1000, 1000, 1e18);
+        vm.prank(safe);
+        mod.setCurrentTokenId(1);
+        pool.setSlot0(TickMath.getSqrtRatioAtTick(1001), 1001);
+        pool.setTickCumulatives(0, int56(999) * 600);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.UnconfirmedExit.selector);
+        vm.expectRevert(AeroRebalancer.UnconfirmedExit.selector);
+        mod.rebalance(block.timestamp);
+        assertEq(mod.nextRebalanceAt(), 0);
+    }
+
     function test_rebalance_revertsInsideGaugePenaltyWindow() public {
         gaugeMock.setPenalty(150, 1_000_000);
         _setValidPosition(1, -1000, 1000, 1e18);
