@@ -7,7 +7,13 @@ Each deployment picks one immutable reward mode:
 - **`aero`** (`stakeInGauge = true`): the position NFT is staked in the pool's CLGauge and earns AERO. The module refuses to unstake inside the gauge's early-unstake penalty window (currently 150 blocks with a 100% penalty on accrued AERO) and reports `PenaltyWindow` from `previewRebalance()`.
 - **`fees`** (`stakeInGauge = false`): the NFT stays in the Safe and earns swap fees; collected fees are compounded into the new position.
 
-One-leg swaps go through the Slipstream `SwapRouter` of the same factory as the pool (`exactInputSingle`), approved for the exact input and reset to zero afterwards. Only the tokens the tracked position releases are redeployed; WETH/cbBTC already sitting in the Safe is never swept.
+One-leg swaps go through the Slipstream `SwapRouter` of the same factory as the pool (`exactInputSingle`), approved for the exact input and reset to zero afterwards. By default, only the tokens the tracked position releases are redeployed.
+
+### Dedicated vaults
+
+Only the Safe can call `setUseAllBalances(true)`. Enable this only if **all current and future WETH and cbBTC in this Safe belong to this strategy**. Each eligible rebalance includes both balances, including previous leftovers, in swap sizing and the protected starting value. This also increases the absolute capital exposed to the percentage loss limits. The module checks the actual swap direction as well as the exit side. AERO and native ETH are not swept.
+
+This does not trigger an immediate deposit. Unused amounts may remain until the next successful rebalance. A large deposit can cause price or reinvestment checks to reject a rebalance. Use `setUseAllBalances(false)` to reserve idle balances again; this does not withdraw deployed capital.
 
 The bundled deploy script targets the **Base mainnet Aero WETH/cbBTC** Slipstream **tick-spacing-1** pool `0xeC3c…74C2`, with gauge, position manager, and router addresses from [`dromos-labs/metadex-slipstream-public`](https://github.com/dromos-labs/metadex-slipstream-public/blob/main/deployment-addresses/cl-base.json). The constructor cross-checks reported factory and gauge links. Verify the deployment addresses independently: a factory getter is not proof of provenance.
 

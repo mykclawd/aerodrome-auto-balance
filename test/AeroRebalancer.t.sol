@@ -237,6 +237,18 @@ contract AeroRebalancerTest is Test {
         new AeroRebalancer(wp);
     }
 
+    function test_onlySafeOptsInAndOut() public {
+        assertFalse(mod.useAllBalances());
+        vm.expectRevert(AeroRebalancer.NotSafe.selector);
+        mod.setUseAllBalances(true);
+        vm.startPrank(safe);
+        mod.setUseAllBalances(true);
+        assertTrue(mod.useAllBalances());
+        mod.setUseAllBalances(false);
+        assertFalse(mod.useAllBalances());
+        vm.stopPrank();
+    }
+
     function test_widthAndCooldown() public {
         assertEq(mod.targetWidth(), 0);
         assertEq(mod.cooldown(), 600);

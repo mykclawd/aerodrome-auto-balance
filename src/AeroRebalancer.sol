@@ -27,8 +27,8 @@ import {FixedPoint96} from "./libraries/FixedPoint96.sol";
 ///                                               which are compounded into the new position on rebalance.
 ///         `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers. Every external call
 ///         routed through the Safe is locked to immutable target contracts and to the minimum sequence of
-///         operations required to keep the position in range. Only the tokens released by the tracked
-///         position are redeployed; pre-existing idle Safe balances are never touched.
+///         operations required to keep the position in range. By default only position proceeds are used. Dedicated
+///         vaults may opt into reinvesting both pool-token balances on every rebalance.
 contract AeroRebalancer is ReentrancyGuard {
     /* -------------------------------------------------------------------------- */
     /*                                  Constants                                  */
@@ -79,6 +79,8 @@ contract AeroRebalancer is ReentrancyGuard {
     uint256 public nextRebalanceAt;
     /// @notice Width (in ticks) used for the next minted range. 0 keeps the current position's width.
     int24 public targetWidth;
+    bool public useAllBalances;
+    event UseAllBalancesSet(bool enabled);
     /// @notice Minimum seconds between successful rebalances.
     uint32 public cooldown;
     event TargetWidthSet(int24 previous, int24 current);
@@ -268,6 +270,12 @@ contract AeroRebalancer is ReentrancyGuard {
         currentTokenId = newId;
     }
 
+    /// @notice Opt a dedicated Safe into using all current and future pool-token balances.
+    function setUseAllBalances(bool enabled) external onlySafe {
+        useAllBalances = enabled;
+        emit UseAllBalancesSet(enabled);
+    }
+
     /// @notice Set the width of the next minted range. Takes effect at the next (out-of-range) rebalance;
     ///         0 restores "keep the current position's width".
     function setTargetWidth(int24 newWidth) external onlySafe {
@@ -350,8 +358,8 @@ contract AeroRebalancer is ReentrancyGuard {
         uint256 newTokenId;
         uint256 amount0ToUse;
         uint256 amount1ToUse;
-        uint256 idle0; // Safe token0 balance before the rebalance touched anything
-        uint256 idle1; // Safe token1 balance before the rebalance touched anything
+        uint256 idle0; // reserved token0 balance
+        uint256 idle1; // reserved token1 balance
     }
 
     function rebalance(uint256 deadline) external nonReentrant onlyKeeperOrSafe returns (RebalanceCtx memory ctx) {
@@ -371,8 +379,15 @@ contract AeroRebalancer is ReentrancyGuard {
         if (!_allowancesClear()) revert StaleApproval();
 
         ctx.valueBefore = _snapshotValue(ctx, ctx.oldLiquidity);
-        ctx.idle0 = _safeBalance(TOKEN0);
-        ctx.idle1 = _safeBalance(TOKEN1);
+        uint256 start0 = _safeBalance(TOKEN0);
+        uint256 start1 = _safeBalance(TOKEN1);
+        if (useAllBalances) {
+            // Protect the contributed capital in addition to the position principal.
+            ctx.valueBefore += start1 + _token0ToToken1(start0, ctx.twapSqrtX96);
+        } else {
+            ctx.idle0 = start0;
+            ctx.idle1 = start1;
+        }
 
         // 1) unstake (gauge claims AERO to the Safe and returns the NFT to the Safe)
         if (STAKED) _safeExec(GAUGE, abi.encodeCall(ICLGauge.withdraw, (ctx.tokenId)));
@@ -405,7 +420,7 @@ contract AeroRebalancer is ReentrancyGuard {
         );
         _safeExec(NPM, abi.encodeCall(INPM.burn, (ctx.tokenId)));
 
-        // Only what the position released (principal + fees) is redeployed.
+        // Exclude only balances reserved by the Safe.
         ctx.amount0ToUse = _safeBalance(TOKEN0) - ctx.idle0;
         ctx.amount1ToUse = _safeBalance(TOKEN1) - ctx.idle1;
 
@@ -581,6 +596,8 @@ contract AeroRebalancer is ReentrancyGuard {
     function _balanceAndSwap(RebalanceCtx memory ctx, uint256 deadline) internal {
         (bool shouldSwap, bool zeroForOne, uint256 amountIn,) = _rangeRatioSwap(ctx, ctx.amount0ToUse, ctx.amount1ToUse);
         if (shouldSwap) {
+            // Added capital can reverse the direction inferred from the exit side.
+            if (!_entryAllowed(ctx.currentTick, ctx.twapTick, !zeroForOne)) revert TwapDeviation();
             _swapExact(ctx, zeroForOne, amountIn, deadline);
         }
     }
@@ -722,7 +739,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
         if (!_allowancesClear()) revert StaleApproval();
 
-        // pre-existing idle Safe balances must be untouched
+        // reserved balances must be untouched
         uint256 bal0 = _safeBalance(TOKEN0);
         uint256 bal1 = _safeBalance(TOKEN1);
         if (bal0 < ctx.idle0 || bal1 < ctx.idle1) revert IdleBalanceSpent();
@@ -873,13 +890,21 @@ contract AeroRebalancer is ReentrancyGuard {
         ctx.newSqrtA = TickMath.getSqrtRatioAtTick(r.newLower);
         ctx.newSqrtB = TickMath.getSqrtRatioAtTick(r.newUpper);
 
-        // simulate the tokens the position would release, valued at TWAP (idle Safe balances are excluded)
+        // simulate the tokens the position would release, valued at TWAP (before optional Safe contributions)
         (uint256 sim0, uint256 sim1) = LiquidityAmounts.getAmountsForLiquidity(
             ctx.twapSqrtX96, TickMath.getSqrtRatioAtTick(oldLower), TickMath.getSqrtRatioAtTick(oldUpper), oldL
         );
 
+        if (useAllBalances) {
+            sim0 += _safeBalance(TOKEN0);
+            sim1 += _safeBalance(TOKEN1);
+        }
         (bool shouldSwap, bool zeroForOne, uint256 amountIn, uint256 expectedOut) = _rangeRatioSwap(ctx, sim0, sim1);
         if (shouldSwap) {
+            if (!_entryAllowed(currentTick, r.twapTick, !zeroForOne)) {
+                r.reason = TwapDeviation.selector;
+                return r;
+            }
             r.zeroForOne = zeroForOne;
             r.amountIn = amountIn;
             r.expectedAmountOut = expectedOut;

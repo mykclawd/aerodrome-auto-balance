@@ -223,6 +223,42 @@ contract AeroRebalancerForkTest is Test {
         );
     }
 
+    function test_allBalancesStaked() public {
+        _allBalances(true);
+    }
+
+    function test_allBalancesFees() public {
+        _allBalances(false);
+    }
+
+    function _allBalances(bool staked) internal {
+        vm.skip(!forkAvailable);
+        vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
+        safe = new MinimalSafe();
+        AeroRebalancer mod = _deploy(staked);
+        (uint256 id,,) = _mint(100, 200, 1e18, 0);
+        if (staked) _stake(id);
+        vm.prank(address(safe));
+        mod.setCurrentTokenId(id);
+        vm.roll(block.number + 200);
+        assertTrue(mod.previewRebalance().zeroForOne);
+        vm.prank(address(safe));
+        mod.setUseAllBalances(true);
+        deal(WETH, address(safe), 1e18, false);
+        deal(CBBTC, address(safe), 1e7, false);
+        AeroRebalancer.PreviewResult memory r = mod.previewRebalance();
+        assertTrue(r.canRebalance);
+        assertFalse(r.zeroForOne);
+        vm.prank(keeper);
+        AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 300);
+        assertGt(ctx.valueBefore, 15e6);
+        assertEq(ctx.idle0, 0);
+        assertEq(ctx.idle1, 0);
+        assertLt(IERC20Minimal(WETH).balanceOf(address(safe)), 1e18);
+        assertLt(IERC20Minimal(CBBTC).balanceOf(address(safe)), 1e7);
+        _assertCentered(mod, ctx, 100);
+    }
+
     function test_configurableWidthStaked() public {
         _checkWidth(true, 30);
     }
