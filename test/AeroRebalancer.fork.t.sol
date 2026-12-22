@@ -8,6 +8,7 @@ import {MinimalSafe} from "./mocks/MinimalSafe.sol";
 import {ICLPool} from "../src/interfaces/ICLPool.sol";
 import {ICLGauge} from "../src/interfaces/ICLGauge.sol";
 import {INonfungiblePositionManager as INPM} from "../src/interfaces/INonfungiblePositionManager.sol";
+import {ISwapRouter} from "../src/interfaces/ISwapRouter.sol";
 import {IERC20Minimal} from "../src/interfaces/IERC20Minimal.sol";
 
 /// @notice End-to-end fork tests against the Aero (aero.xyz) WETH/cbBTC Slipstream pool on Base mainnet.
@@ -260,7 +261,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_configurableWidthStaked() public {
-        _checkWidth(true, 30);
+        _checkWidth(true, 60);
     }
 
     function test_configurableWidthFees() public {
@@ -277,8 +278,8 @@ contract AeroRebalancerForkTest is Test {
         vm.startPrank(address(safe));
         mod.setCurrentTokenId(oldId);
         vm.expectRevert(AeroRebalancer.InvalidParam.selector);
-        mod.setTargetWidth(9);
-        mod.setTargetWidth(10);
+        mod.setTargetWidth(49);
+        mod.setTargetWidth(50);
         mod.setTargetWidth(width);
         mod.setCooldown(180);
         vm.stopPrank();
@@ -298,6 +299,75 @@ contract AeroRebalancerForkTest is Test {
         vm.stopPrank();
         assertEq(mod.nextRebalanceAt(), unlock);
         assertEq(mod.previewRebalance().reason, AeroRebalancer.Cooldown.selector);
+    }
+
+    function test_redeployInRangeStaked() public {
+        _redeploy(true, 0);
+    }
+
+    function test_redeployInRangeFees() public {
+        _redeploy(false, 0);
+    }
+
+    // Spot sits several ticks from TWAP inside the old range, where a TWAP-only withdrawal minimum would revert.
+    function test_redeployInRangeWithSpotAwayFromTwap() public {
+        _redeploy(true, 60e18);
+    }
+
+    function _redeploy(bool staked, uint256 push) internal {
+        vm.skip(!forkAvailable);
+        vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
+        safe = new MinimalSafe();
+        uint256 dl = block.timestamp + 5000; // fixed: via-IR may cache block.timestamp across warps
+        AeroRebalancer mod = _deploy(staked);
+        (uint256 oldId,,) = _mint(-50, 50, 1e18, 1e7);
+        if (staked) _stake(oldId);
+        vm.startPrank(address(safe));
+        mod.setCurrentTokenId(oldId);
+        mod.setMaxSlippageBps(50);
+        mod.setTargetWidth(600);
+        mod.setUseAllBalances(true);
+        vm.stopPrank();
+        deal(WETH, address(safe), 1e18, false);
+
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.InRange.selector);
+        vm.prank(keeper);
+        vm.expectRevert(AeroRebalancer.InRange.selector);
+        mod.rebalance(dl);
+
+        vm.prank(keeper);
+        vm.expectRevert(AeroRebalancer.NotSafe.selector);
+        mod.requestRedeploy(true);
+        vm.prank(address(safe));
+        mod.requestRedeploy(true);
+        if (staked) {
+            assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
+            vm.roll(block.number + 200);
+        }
+        if (push != 0) {
+            (, int24 t0,,,,) = ICLPool(POOL).slot0();
+            deal(WETH, address(this), push, false);
+            IERC20Minimal(WETH).approve(SWAP_ROUTER, push);
+            ISwapRouter(SWAP_ROUTER)
+                .exactInputSingle(
+                    ISwapRouter.ExactInputSingleParams(
+                        WETH, CBBTC, TICK_SPACING, address(this), block.timestamp, push, 0, 0
+                    )
+                );
+            (, int24 t1,,,,) = ICLPool(POOL).slot0();
+            assertLt(t1, t0 - 2, "price moved");
+        }
+        assertTrue(mod.previewRebalance().canRebalance, "eligible");
+        vm.prank(keeper);
+        AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(dl);
+        _assertCentered(mod, ctx, 600);
+        assertFalse(mod.redeployRequested(), "one shot");
+        assertLt(IERC20Minimal(WETH).balanceOf(address(safe)), 2e16, "deposit deployed");
+
+        vm.warp(block.timestamp + 601);
+        vm.prank(keeper);
+        vm.expectRevert(AeroRebalancer.InRange.selector);
+        mod.rebalance(dl);
     }
 
     // Pinned regression for audit 1324: both directions reverted Underinvested before recentering.

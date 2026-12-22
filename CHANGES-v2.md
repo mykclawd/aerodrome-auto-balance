@@ -55,3 +55,9 @@ See the "Audit log" section below (appended as each onedollaraudit.com report is
 - The default per-call loss cap is now 30 bps. The cumulative TWAP-relative budget remains 100 bps, counted in ppm (100 ppm = 1 bp). Read lossUsedPpm() and interpret BudgetReset in ppm. Even an honest trend can consume budget. Neither limit guarantees realized execution costs or total portfolio returns.
 - Entry and preview allow only half the deviation band in the direction of the expected swap (10 ticks at defaults), leaving headroom within the unchanged 20-tick post-swap limit. Extreme impact still reverts deliberately. Simulate before submitting.
 - Use a dedicated keeper, monitor budget and idle funds, and review pending transactions before resetting. Do not automate resets. Verify dependencies and build artifacts before deployment.
+
+## Dedicated-vault configuration (PR 2, unaudited until noted below)
+
+- `setTargetWidth`, `setCooldown` and `setUseAllBalances` are Safe-only settings, so width and capital use change without a new deployment. Width floor is 50 ticks: below that the range is too close to the deviation gate to mint reliably, and 30-day replays lost most at narrow widths.
+- `requestRedeploy(true)` allows one rebalance while the position is still in range. At wide settings price may not leave the range for weeks, which would otherwise delay a new width, a deposit or leftovers. It replaces only the exit condition; spot must be within half the effective deviation of TWAP both ways, and every other check still applies.
+- Withdrawal minimums now use the lower of the spot and TWAP amounts. In range the token mix moves with every tick, so a TWAP-only minimum rejects honest withdrawals. The out-of-range path is unchanged because both prices sit on the same side.

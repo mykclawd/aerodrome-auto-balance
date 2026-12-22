@@ -276,6 +276,45 @@ contract AeroRebalancerTest is Test {
         vm.stopPrank();
     }
 
+    function test_requestRedeploy_gate() public {
+        vm.expectRevert(AeroRebalancer.NotSafe.selector);
+        mod.requestRedeploy(true);
+        vm.prank(safe);
+        vm.expectRevert(AeroRebalancer.TokenIdUnset.selector);
+        mod.requestRedeploy(true);
+
+        gaugeMock.setPenalty(150, 1_000_000); // next check after the entry gate, so it marks a passed gate
+        _setValidPosition(1, -1000, 1000, 1e18);
+        _setValidPosition(2, -1000, 1000, 1e18);
+        vm.startPrank(safe);
+        mod.setCurrentTokenId(1);
+        mod.requestRedeploy(true);
+        vm.stopPrank();
+        int24 limit = mod.effectiveDeviation() / 2;
+        assertEq(limit, 12);
+        pool.setTickCumulatives(0, 0); // TWAP at tick 0
+
+        for (int24 side = -1; side <= 1; side += 2) {
+            pool.setSlot0(TickMath.getSqrtRatioAtTick(side * (limit + 1)), side * (limit + 1));
+            assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
+            vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+            mod.rebalance(block.timestamp);
+            pool.setSlot0(TickMath.getSqrtRatioAtTick(side * limit), side * limit);
+            assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
+        }
+
+        vm.prank(safe);
+        mod.requestRedeploy(false);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.InRange.selector);
+
+        // registering another position drops an outstanding request
+        vm.startPrank(safe);
+        mod.requestRedeploy(true);
+        mod.setCurrentTokenId(2);
+        vm.stopPrank();
+        assertFalse(mod.redeployRequested());
+    }
+
     function test_setters_revertWhenNotSafe() public {
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
         mod.setTwapWindow(60);

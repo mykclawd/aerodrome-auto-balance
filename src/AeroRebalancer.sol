@@ -70,7 +70,7 @@ contract AeroRebalancer is ReentrancyGuard {
     uint256 public constant LOSS_LIMIT_BPS = 100;
     /// @dev Hard floor for any range the module tracks or mints. Narrow ranges rebalance more often and spend
     ///      the loss budget faster; the Safe chooses the operating width with `setTargetWidth`.
-    int24 public constant MIN_WIDTH = 10;
+    int24 public constant MIN_WIDTH = 50;
     int24 public constant MAX_WIDTH = 20_000;
     uint32 public constant MIN_COOLDOWN = 60;
     uint32 public constant MAX_COOLDOWN = 1 days;
@@ -80,6 +80,9 @@ contract AeroRebalancer is ReentrancyGuard {
     /// @notice Width (in ticks) used for the next minted range. 0 keeps the current position's width.
     int24 public targetWidth;
     bool public useAllBalances;
+    /// @notice One-shot Safe request to rebalance even while the position is still in range.
+    bool public redeployRequested;
+    event RedeployRequestSet(bool requested);
     event UseAllBalancesSet(bool enabled);
     /// @notice Minimum seconds between successful rebalances.
     uint32 public cooldown;
@@ -266,6 +269,7 @@ contract AeroRebalancer is ReentrancyGuard {
                 || (tickLower % TICK_SPACING) != 0 || (tickUpper % TICK_SPACING) != 0
         ) revert ConfigMismatch();
         _requireCustody(newId);
+        _setRedeployRequested(false); // a request belongs to the position it was made for
         emit CurrentTokenIdSet(currentTokenId, newId);
         currentTokenId = newId;
     }
@@ -276,7 +280,7 @@ contract AeroRebalancer is ReentrancyGuard {
         emit UseAllBalancesSet(enabled);
     }
 
-    /// @notice Set the width of the next minted range. Takes effect at the next (out-of-range) rebalance;
+    /// @notice Set the width of the next minted range. Takes effect at the next rebalance (see `requestRedeploy`);
     ///         0 restores "keep the current position's width".
     function setTargetWidth(int24 newWidth) external onlySafe {
         if (newWidth != 0 && (newWidth < MIN_WIDTH || newWidth > MAX_WIDTH || newWidth % TICK_SPACING != 0)) {
@@ -284,6 +288,20 @@ contract AeroRebalancer is ReentrancyGuard {
         }
         emit TargetWidthSet(targetWidth, newWidth);
         targetWidth = newWidth;
+    }
+
+    /// @notice Ask for one rebalance without waiting for price to leave the range, so a new width, a deposit or
+    ///         leftovers take effect promptly. Consumed by the next successful rebalance. Every other check
+    ///         (pause, cooldown, gauge penalty, oracle deviation, slippage, loss limits) still applies.
+    function requestRedeploy(bool requested) external onlySafe {
+        if (requested && currentTokenId == 0) revert TokenIdUnset();
+        _setRedeployRequested(requested);
+    }
+
+    function _setRedeployRequested(bool requested) internal {
+        if (redeployRequested == requested) return;
+        redeployRequested = requested;
+        emit RedeployRequestSet(requested);
     }
 
     /// @notice Set the minimum time between successful rebalances. Does not shorten a cooldown already running.
@@ -458,6 +476,7 @@ contract AeroRebalancer is ReentrancyGuard {
         _enforcePostInvariants(ctx);
         _chargeLoss(ctx.valueBefore, ctx.valueAfter);
 
+        _setRedeployRequested(false);
         emit CurrentTokenIdSet(ctx.tokenId, ctx.newTokenId);
         currentTokenId = ctx.newTokenId;
 
@@ -501,14 +520,28 @@ contract AeroRebalancer is ReentrancyGuard {
     }
 
     function _checkTwapAndOutOfRange(RebalanceCtx memory ctx) internal view {
-        // out-of-range gate
-        if (ctx.currentTick >= ctx.oldLower && ctx.currentTick < ctx.oldUpper) revert InRange();
-
-        // TWAP sanity vs spot
         ctx.twapTick = OracleLibrary.consult(POOL, twapWindow);
-        if (!_entryAllowed(ctx.currentTick, ctx.twapTick, ctx.currentTick >= ctx.oldUpper)) revert TwapDeviation();
-        if (!_confirmedExit(ctx.currentTick, ctx.twapTick, ctx.oldLower, ctx.oldUpper)) revert UnconfirmedExit();
+        bytes4 reason = _entryReason(ctx.currentTick, ctx.twapTick, ctx.oldLower, ctx.oldUpper);
+        if (reason == InRange.selector) revert InRange();
+        if (reason == TwapDeviation.selector) revert TwapDeviation();
+        if (reason == UnconfirmedExit.selector) revert UnconfirmedExit();
         ctx.twapSqrtX96 = TickMath.getSqrtRatioAtTick(ctx.twapTick);
+    }
+
+    /// @dev Why a rebalance may not start now, or 0 if it may. Shared by `rebalance` and `previewRebalance`.
+    function _entryReason(int24 spot, int24 avg, int24 lower, int24 upper) internal view returns (bytes4) {
+        bytes4 reason;
+        if (spot >= lower && spot < upper) reason = InRange.selector;
+        else if (!_entryAllowed(spot, avg, spot >= upper)) reason = TwapDeviation.selector;
+        else if (!_confirmedExit(spot, avg, lower, upper)) reason = UnconfirmedExit.selector;
+        // A Safe request replaces the exit condition, never the oracle check. With no exit side to imply the swap
+        // direction, spot must be close to TWAP both ways. A normally eligible rebalance is never delayed by it.
+        if (reason != bytes4(0) && redeployRequested) {
+            int24 limit = effectiveDeviation() / 2;
+            int24 move = spot - avg;
+            reason = move >= -limit && move <= limit ? bytes4(0) : TwapDeviation.selector;
+        }
+        return reason;
     }
 
     // Reserve at least half the deviation band when the swap would extend the move.
@@ -758,14 +791,15 @@ contract AeroRebalancer is ReentrancyGuard {
                 || IERC20Minimal(TOKEN1).allowance(SAFE, SWAP_ROUTER) != 0);
     }
 
+    /// @dev Withdrawal minimum from the lower of the spot and TWAP amounts. Out of range both agree. In range
+    ///      (a requested redeploy) the token mix moves with every tick, so a TWAP-only minimum would reject an
+    ///      honest withdrawal; the spot side is bounded by the oracle deviation gate checked on entry.
     function _withdrawAmountMin(RebalanceCtx memory ctx, bool amount0) internal view returns (uint256) {
-        (uint256 expA0, uint256 expA1) = LiquidityAmounts.getAmountsForLiquidity(
-            ctx.twapSqrtX96,
-            TickMath.getSqrtRatioAtTick(ctx.oldLower),
-            TickMath.getSqrtRatioAtTick(ctx.oldUpper),
-            ctx.oldLiquidity
-        );
-        uint256 expected = amount0 ? expA0 : expA1;
+        uint160 a = TickMath.getSqrtRatioAtTick(ctx.oldLower);
+        uint160 b = TickMath.getSqrtRatioAtTick(ctx.oldUpper);
+        (uint256 t0, uint256 t1) = LiquidityAmounts.getAmountsForLiquidity(ctx.twapSqrtX96, a, b, ctx.oldLiquidity);
+        (uint256 s0, uint256 s1) = LiquidityAmounts.getAmountsForLiquidity(ctx.sqrtPriceX96, a, b, ctx.oldLiquidity);
+        uint256 expected = amount0 ? (t0 < s0 ? t0 : s0) : (t1 < s1 ? t1 : s1);
         return expected * (BPS_DENOM - maxSlippageBps) / BPS_DENOM;
     }
 
@@ -854,21 +888,9 @@ contract AeroRebalancer is ReentrancyGuard {
         (,,,,, int24 oldLower, int24 oldUpper, uint128 oldL,,,,) = INPM(NPM).positions(tid);
         r.currentTick = currentTick;
 
-        if (currentTick >= oldLower && currentTick < oldUpper) {
-            r.reason = InRange.selector;
-            return r;
-        }
-
         r.twapTick = OracleLibrary.consult(POOL, twapWindow);
-        if (!_entryAllowed(currentTick, r.twapTick, currentTick >= oldUpper)) {
-            r.reason = TwapDeviation.selector;
-            return r;
-        }
-
-        if (!_confirmedExit(currentTick, r.twapTick, oldLower, oldUpper)) {
-            r.reason = UnconfirmedExit.selector;
-            return r;
-        }
+        r.reason = _entryReason(currentTick, r.twapTick, oldLower, oldUpper);
+        if (r.reason != bytes4(0)) return r;
         if (STAKED && _inPenaltyWindow(tid)) {
             r.reason = PenaltyWindow.selector;
             return r;
