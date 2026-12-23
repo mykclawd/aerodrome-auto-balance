@@ -1,13 +1,19 @@
 # Aero Auto-Balance
 
-`AeroRebalancer` is a [**Gnosis Safe module**](https://docs.safe.global/advanced/smart-account-modules) for **Base**. It centers an **Aero (aero.xyz) Slipstream** concentrated-liquidity position on the pool's current tick by withdrawing liquidity, swapping as needed, minting a new position with the **same tick width**, and enforcing TWAP-deviation, slippage, deadline, idle-balance, and LP-principal value-floor checks. `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers; configuring the Safe, enabling the module, and setting strategy parameters stays with Safe owners.
+`AeroRebalancer` is a [**Gnosis Safe module**](https://docs.safe.global/advanced/smart-account-modules) for **Base**. It centers an **Aero (aero.xyz) Slipstream** concentrated-liquidity position on the pool's current tick by withdrawing liquidity, swapping as needed, minting a new position with the **current width by default or a Safe-selected width**, and enforcing TWAP-deviation, slippage, deadline, idle-balance, and LP-principal value-floor checks. `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers; configuring the Safe, enabling the module, and setting strategy parameters stays with Safe owners.
 
 Each deployment picks one immutable reward mode:
 
 - **`aero`** (`stakeInGauge = true`): the position NFT is staked in the pool's CLGauge and earns AERO. The module refuses to unstake inside the gauge's early-unstake penalty window (currently 150 blocks with a 100% penalty on accrued AERO) and reports `PenaltyWindow` from `previewRebalance()`.
 - **`fees`** (`stakeInGauge = false`): the NFT stays in the Safe and earns swap fees; collected fees are compounded into the new position.
 
-One-leg swaps go through the Slipstream `SwapRouter` of the same factory as the pool (`exactInputSingle`), approved for the exact input and reset to zero afterwards. Only the tokens the tracked position releases are redeployed; WETH/cbBTC already sitting in the Safe is never swept.
+One-leg swaps go through the Slipstream `SwapRouter` of the same factory as the pool (`exactInputSingle`), approved for the exact input and reset to zero afterwards. By default, only the tokens the tracked position releases are redeployed.
+
+### Dedicated vaults
+
+Only the Safe can call `setUseAllBalances(true)`. Enable this only if **all current and future WETH and cbBTC in this Safe belong to this strategy**. Each eligible rebalance includes both balances, including previous leftovers, in swap sizing and the protected starting value. This also increases the absolute capital exposed to the percentage loss limits. AERO and native ETH are not swept.
+
+This does not trigger an immediate deposit. Unused amounts may remain until the next successful rebalance; use `requestRedeploy(validUntil)` to put them to work without waiting for price to leave the range. A deposit too large for one swap within the oracle band blocks every rebalance, including ordinary out-of-range ones, until the Safe turns the mode off, removes the surplus or balances it by hand. Use `setUseAllBalances(false)` to reserve idle balances again; this does not withdraw deployed capital.
 
 The bundled deploy script targets the **Base mainnet Aero WETH/cbBTC** Slipstream **tick-spacing-1** pool `0xeC3c…74C2`, with gauge, position manager, and router addresses from [`dromos-labs/metadex-slipstream-public`](https://github.com/dromos-labs/metadex-slipstream-public/blob/main/deployment-addresses/cl-base.json). The constructor cross-checks reported factory and gauge links. Verify the deployment addresses independently: a factory getter is not proof of provenance.
 
@@ -48,7 +54,6 @@ cp .env.example .env
 | `BASE_RPC_URL` | Base RPC (e.g. `https://mainnet.base.org` or your provider) |
 | `BASESCAN_API_KEY` | Optional—verification / explorer tooling if you use it |
 | `SAFE_ADDRESS` | The Gnosis Safe that will own positions and enable this module; read by [`DeployAeroRebalancer.s.sol`](script/DeployAeroRebalancer.s.sol) via `vm.envAddress` |
-| `KEEPER_ADDRESSES` | Optional comma-separated keeper addresses to allowlist at deployment |
 | `REWARD_MODE` | Optional `aero` (default, stake in gauge) or `fees` (unstaked, earn swap fees) |
 
 Never commit `.env`. With Foundry’s default behavior, **`forge script` loads `.env` from the repo root** when present, so `SAFE_ADDRESS` and `BASE_RPC_URL` are picked up automatically for the commands below—you can still override with `export` or inline flags.
@@ -79,7 +84,6 @@ Deployer **pays gas** and sends the contract creation transaction; the **module�
 | Input | Where it comes from |
 |-------|---------------------|
 | `SAFE_ADDRESS` | `.env` (or shell), read inside the script |
-| `KEEPER_ADDRESSES` | Optional `.env` or shell value; comma-separated addresses allowlisted as initial keepers in the constructor |
 | `BASE_RPC_URL` | `.env` or `--rpc-url` |
 | `BASESCAN_API_KEY` | `.env` or shell, used by Foundry when `--verify` is passed |
 | Deployer signing key | **CLI only**—[`--private-key`](https://book.getfoundry.sh/reference/forge/forge-script#wallet-options), [`--keystore`](https://book.getfoundry.sh/reference/forge/forge-script#wallet-options), [`--ledger`](https://book.getfoundry.sh/reference/forge/forge-script#wallet-options), [`--interactive`](https://book.getfoundry.sh/reference/forge/forge-script#wallet-options), etc.—not from `.env` |
@@ -104,21 +108,10 @@ forge script script/DeployAeroRebalancer.s.sol:DeployAeroRebalancer \
   --private-key "$DEPLOY_PK"
 ```
 
-To pass initial keepers as a direct script parameter instead of `KEEPER_ADDRESSES`, call the overloaded script entrypoint:
-
-```bash
-forge script script/DeployAeroRebalancer.s.sol:DeployAeroRebalancer \
-  --sig "run(address[])" \
-  "[$KEEPER_1,$KEEPER_2]" \
-  --rpc-url "$BASE_RPC_URL" \
-  --broadcast \
-  --verify \
-  --private-key "$DEPLOY_PK"
-```
 
 The `--verify` flag uses the `base` explorer configuration in [`foundry.toml`](foundry.toml) and the `BASESCAN_API_KEY` environment variable. You can instead pass `--private-key <hex_private_key>` inline, or use `--keystore`, `--ledger`, `--interactive`, etc.—see [`forge script` wallet options](https://book.getfoundry.sh/reference/forge/forge-script#wallet-options). Raw keys can end up in **shell history** and process listings; keystores or hardware wallets are safer when you can use them.
 
-On success, `forge script` prints the deployed contract address and writes run artifacts under `broadcast/` (ignored by git). The script also **logs** the module address, configured Safe, and initial keepers when `KEEPER_ADDRESSES` is set or direct keepers are passed.
+On success, `forge script` prints the deployed contract address and writes run artifacts under `broadcast/` (ignored by git). The script also **logs** the module address, configured Safe.
 
 ### Enable on the Safe (required)
 
@@ -136,7 +129,7 @@ Liquidity withdrawals and swaps are executed **through the Safe** via `execTrans
 
 Configurable via Safe-originated transactions on the module (see [`src/AeroRebalancer.sol`](src/AeroRebalancer.sol)):
 
-- `setKeeper(keeper, allowed)` – allow bots or EOAs to call `rebalance(deadline)` (Safe can always call it). Initial keepers can also be configured at deploy time with `KEEPER_ADDRESSES`.
+- `setKeeper(keeper, allowed)` – allow plain EOAs to call `rebalance(deadline)` (the Safe can always call it). There are no deploy-time keepers.
 - `setTwapWindow`, `setMaxTickDeviation`, `setMaxSlippageBps`, `setMaxRebalanceLossBps`
 - `pause` / `unpause`
 
@@ -162,7 +155,19 @@ SPDX-License-Identifier: MIT (see contract headers).
 
 ## Operating limits after audit 1322
 
-Use widths of at least 100 ticks (about 1% total at spacing 1). This excludes three-tick strategies. The deployment uses 600 seconds for TWAP and cooldown, a 20-tick deviation gate and 50 bps slippage. Effective deviation cannot exceed half the numerical slippage setting in ticks. Fees and impact can still cause a revert. Simulate from the keeper before sending; preview is not an execution guarantee.
+This revision requires a new module deployment and Safe authorization. Merging does not change an existing module. The previous audits do not cover this revision.
+
+- Only the Safe can call `setTargetWidth(int24)`. Use total width in ticks, not half-width or the pool’s fixed tick spacing. Tracked and target widths must be 100–20,000 ticks and aligned to pool spacing. On Base CL1, 100 ticks spans about 1% in total. A narrow range may fail the existing TWAP or reinvestment checks.
+- Setting a target does not trade or change the current NFT. The next eligible rebalance uses it and it persists. Set `0` to inherit the then-current NFT width, not necessarily the original 100 ticks. Preview estimates the new range before price impact.
+- Only the Safe can call `requestRedeploy(uint64 validUntil)` (absolute timestamp, at most one day ahead; 0 cancels). Until then it allows one rebalance without a TWAP-confirmed exit from the range, so a new width takes effect promptly. Deposits and leftovers are included only with `setUseAllBalances(true)`. Spot must be within half the effective deviation of TWAP in both directions; every other check is unchanged. Changing any setting except the cooldown, pausing, registering a position or a successful rebalance clears it, so make it the last call of a configuration batch.
+- Every start needs spot, and the closing tick of each of the last 30 seconds, within half the effective deviation of TWAP in both directions. Spot must also be within 2 ticks of each of the last 5 seconds, so a pushed price has to be in place at five second boundaries in a row. Over 30 days this passed about 80% of the time at evenly spaced samples; the keeper retries.
+- TWAP and spot must each be within 40 bps of the Chainlink ETH/USD and BTC/USD ratio. This fails closed when an answer is over 25 minutes old or predates the last sequencer status change, when the L2 sequencer feed reports an outage, and after recovery until one TWAP window has passed and both feeds have published again. The Safe can always exit by hand.
+- All times are L2 block time. After a sequencer stall, catch-up blocks can carry old timestamps in which every check looks fresh. No contract can detect that, so a keeper must not send while the chain head lags real time, must use short deadlines and must drop pending transactions on a stall. Pause the module during a Base incident.
+- Keepers must be plain EOAs sending direct transactions; contracts and accounts with delegated code (EIP-7702) are rejected. This removes atomic, flash-funded sandwiches, not same-block ordering. Treat a keeper key as able to spend the loss budget, plus the residual described under audit 1339 in `CHANGES-v2.md`. That residual only pays against a vault worth millions; review the design before holding that much. Prefer `requestRedeploy` plus a keeper over a Safe-signed `rebalance`: signatures for the latter can be executed by anyone, at a moment they choose, until its deadline. Never allowlist the L2 alias of an L1 contract.
+- No other module or fallback handler on the Safe may be able to call this module as the Safe.
+- Only the Safe can call `setCooldown(uint32)` with 60–86,400 seconds. It initializes from the constructor TWAP window and then changes independently. A running cooldown keeps its deadline. The gauge penalty window and keeper polling interval still apply.
+
+The deployment uses 600 seconds for TWAP and cooldown, a 20-tick deviation gate and 50 bps slippage. Effective deviation cannot exceed half the numerical slippage setting in ticks. Fees and impact can still cause a revert. Simulate from the keeper before sending; preview is not an execution guarantee.
 
 The new NFT alone must hold at least 95% of the protected starting value at TWAP. A transaction that would leave more behind without offsetting gains reverts. Reduce position size or widen the range if this persists.
 

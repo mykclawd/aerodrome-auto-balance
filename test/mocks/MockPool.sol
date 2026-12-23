@@ -21,7 +21,7 @@ contract MockPool {
         token1 = _token1;
         tickSpacing = _tickSpacing;
         gauge = _gauge;
-        observationCardinality = 100;
+        observationCardinality = 2000;
     }
 
     function setSlot0(uint160 _sqrt, int24 _tick) external {
@@ -38,15 +38,43 @@ contract MockPool {
         return (sqrtPriceX96, tick, 0, observationCardinality, observationCardinality, true);
     }
 
-    function observe(uint32[] calldata)
+    bool internal recentSet;
+    int24 internal recentTick;
+
+    /// @dev Close of the seconds from 30 to 6 seconds ago. Unset, they agree with the TWAP.
+    function setRecentTick(int24 t) external {
+        recentSet = true;
+        recentTick = t;
+    }
+
+    bool internal lastSet;
+    int24 internal lastTick;
+
+    /// @dev Close of each of the last five seconds.
+    function setLastTick(int24 t) external {
+        lastSet = true;
+        lastTick = t;
+    }
+
+    function observe(uint32[] calldata ago)
         external
         view
         returns (int56[] memory tickCumulatives, uint160[] memory slpcX128)
     {
-        tickCumulatives = new int56[](2);
-        tickCumulatives[0] = tickCumulativeAtWindowStart;
-        tickCumulatives[1] = tickCumulativeNow;
-        slpcX128 = new uint160[](2);
+        tickCumulatives = new int56[](ago.length);
+        slpcX128 = new uint160[](ago.length);
+        if (ago.length == 2) {
+            // cumulatives in tests describe the whole TWAP window
+            tickCumulatives[0] = tickCumulativeAtWindowStart;
+            tickCumulatives[1] = tickCumulativeNow;
+            return (tickCumulatives, slpcX128);
+        }
+        // one point per second: the last five closed at `lastTick` (spot unless set), earlier ones at `recentTick`
+        int56 mean = (tickCumulativeNow - tickCumulativeAtWindowStart) / 600;
+        for (uint256 i = 1; i < ago.length; ++i) {
+            int56 t = ago[i] < 5 ? int56(lastSet ? lastTick : tick) : (recentSet ? int56(recentTick) : mean);
+            tickCumulatives[i] = tickCumulatives[i - 1] + t;
+        }
     }
 
     /// @dev The mock pool doubles as its own factory.
