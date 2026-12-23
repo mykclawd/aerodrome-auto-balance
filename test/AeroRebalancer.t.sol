@@ -588,10 +588,15 @@ contract AeroRebalancerTest is Test {
         mod.setTwapWindow(300);
     }
 
-    function test_setCurrentTokenId_rejectsZero() public {
-        vm.prank(safe);
-        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+    function test_setCurrentTokenId_zeroClearsAndDisarms() public {
+        _ready();
+        vm.startPrank(safe);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
         mod.setCurrentTokenId(0);
+        vm.stopPrank();
+        assertEq(mod.currentTokenId(), 0);
+        assertEq(mod.redeployValidUntil(), 0);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.TokenIdUnset.selector);
     }
 
     function test_setCurrentTokenId_revertsOnPoolConfigMismatch() public {

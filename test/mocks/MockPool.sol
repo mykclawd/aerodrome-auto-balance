@@ -41,7 +41,7 @@ contract MockPool {
     bool internal recentSet;
     int24 internal recentTick;
 
-    /// @dev Make the 30-second mean differ from the long TWAP. Unset, both agree.
+    /// @dev Close of the seconds from 30 to 6 seconds ago. Unset, they agree with the TWAP.
     function setRecentTick(int24 t) external {
         recentSet = true;
         recentTick = t;
@@ -50,7 +50,7 @@ contract MockPool {
     bool internal lastSet;
     int24 internal lastTick;
 
-    /// @dev Tick of the last completed second.
+    /// @dev Close of each of the last five seconds.
     function setLastTick(int24 t) external {
         lastSet = true;
         lastTick = t;
@@ -61,17 +61,20 @@ contract MockPool {
         view
         returns (int56[] memory tickCumulatives, uint160[] memory slpcX128)
     {
-        tickCumulatives = new int56[](2);
-        tickCumulatives[0] = tickCumulativeAtWindowStart;
-        tickCumulatives[1] = tickCumulativeNow;
-        if (ago[0] <= 30) {
-            // cumulatives in tests describe a 600-second window
-            int56 mean = recentSet ? int56(recentTick) : (tickCumulativeNow - tickCumulativeAtWindowStart) / 600;
-            // with no trade in the current second, the last completed second closed at spot
-            if (ago[0] == 1) mean = lastSet ? lastTick : tick;
-            tickCumulatives[1] = tickCumulatives[0] + mean * int56(uint56(ago[0]));
+        tickCumulatives = new int56[](ago.length);
+        slpcX128 = new uint160[](ago.length);
+        if (ago.length == 2) {
+            // cumulatives in tests describe the whole TWAP window
+            tickCumulatives[0] = tickCumulativeAtWindowStart;
+            tickCumulatives[1] = tickCumulativeNow;
+            return (tickCumulatives, slpcX128);
         }
-        slpcX128 = new uint160[](2);
+        // one point per second: the last five closed at `lastTick` (spot unless set), earlier ones at `recentTick`
+        int56 mean = (tickCumulativeNow - tickCumulativeAtWindowStart) / 600;
+        for (uint256 i = 1; i < ago.length; ++i) {
+            int56 t = ago[i] < 5 ? int56(lastSet ? lastTick : tick) : (recentSet ? int56(recentTick) : mean);
+            tickCumulatives[i] = tickCumulatives[i - 1] + t;
+        }
     }
 
     /// @dev The mock pool doubles as its own factory.

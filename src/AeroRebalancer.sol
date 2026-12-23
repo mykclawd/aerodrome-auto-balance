@@ -40,13 +40,15 @@ contract AeroRebalancer {
     int24 public constant MAX_ALLOWED_TICK_DEVIATION = 24;
     uint32 public constant MIN_TWAP_WINDOW = 300;
     uint32 public constant MAX_TWAP_WINDOW = 1800;
-    /// @dev Short mean that must agree with the TWAP. A swap in the caller's own transaction cannot move it.
+    /// @dev Each of the last RECENT_WINDOW seconds must have closed near the TWAP.
     uint32 public constant RECENT_WINDOW = 30;
+    /// @dev Spot must match each of the last CALM_SECONDS seconds, so a pushed price has to be held against arbitrage.
+    uint32 public constant CALM_SECONDS = 5;
     /// @dev Largest accepted distance between the TWAP and the Chainlink token0/token1 price.
     uint256 public constant MAX_REFERENCE_DEVIATION_BPS = 40;
     uint256 public constant MAX_FEED_AGE = 25 minutes; // 20-minute heartbeat plus margin
-    /// @dev Largest accepted move, in ticks, since the last completed second. Bounds a push made earlier in the block.
-    int24 public constant IN_BLOCK_TOLERANCE = 2;
+    /// @dev Largest accepted distance, in ticks, between spot and each of the last CALM_SECONDS seconds.
+    int24 public constant CALM_TOLERANCE = 2;
     uint256 public constant MIN_REDEPLOY_WINDOW = 5 minutes;
     int24 public constant MIN_TICK_DEVIATION = 4;
     uint16 public constant MIN_SLIPPAGE_BPS = 8;
@@ -300,7 +302,12 @@ contract AeroRebalancer {
     }
 
     function setCurrentTokenId(uint256 newId) external onlySafe {
-        if (newId == 0) revert InvalidParam();
+        if (newId == 0) {
+            _setRedeploy(0);
+            emit CurrentTokenIdSet(currentTokenId, 0);
+            currentTokenId = 0;
+            return;
+        }
         (,, address token0, address token1, int24 spacing, int24 tickLower, int24 tickUpper, uint128 liq,,,,) =
             INPM(NPM).positions(newId);
         if (
@@ -597,26 +604,36 @@ contract AeroRebalancer {
             if (!_confirmedExit(spot, avg, lower, upper)) return UnconfirmedExit.selector;
         }
         if (!_marketCalm(spot, avg)) return TwapDeviation.selector;
-        return _referenceReason(avg, twapWindow);
+        bytes4 reason = _referenceReason(avg, twapWindow);
+        return reason != bytes4(0) ? reason : _referenceReason(spot, twapWindow);
     }
 
     /// @dev Spot is set by whoever trades last, including a keeper, so on its own it cannot show that the market agrees
     ///      with the TWAP. If it does not, the Safe could trade at a stale price that the loss limits, also valued at
-    ///      TWAP, never see. Spot, the last completed second and the last 30 seconds must all be close to TWAP. The pool
-    ///      means cannot see trades inside the current second, so spot must also be within IN_BLOCK_TOLERANCE of the
-    ///      last completed one. That holds for every caller, including a relayed Safe transaction.
+    ///      TWAP, never see. Averages do not help: they dilute a move that is a few seconds old. So look at the tick in
+    ///      force at the end of every recent second. A market that has moved away fails, and a push back must be held
+    ///      for CALM_SECONDS against arbitrage. A move and its reversal inside single seconds stay invisible here.
     function _marketCalm(int24 spot, int24 avg) internal view returns (bool) {
         int24 limit = effectiveDeviation() / 2;
-        int24 last = OracleLibrary.consult(POOL, 1);
-        return _within(spot, last, IN_BLOCK_TOLERANCE) && _within(spot, avg, limit) && _within(last, avg, limit)
-            && _within(OracleLibrary.consult(POOL, RECENT_WINDOW), avg, limit);
+        if (!_within(spot, avg, limit)) return false;
+        uint32[] memory ago = new uint32[](RECENT_WINDOW + 1);
+        for (uint32 i = 0; i <= RECENT_WINDOW; ++i) {
+            ago[i] = RECENT_WINDOW - i;
+        }
+        (int56[] memory cumulatives,) = ICLPool(POOL).observe(ago);
+        for (uint256 i = 0; i < RECENT_WINDOW; ++i) {
+            int24 second = int24(cumulatives[i + 1] - cumulatives[i]);
+            if (!_within(second, avg, limit)) return false;
+            if (i + CALM_SECONDS >= RECENT_WINDOW && !_within(spot, second, CALM_TOLERANCE)) return false;
+        }
+        return true;
     }
 
     function _within(int24 a, int24 b, int24 limit) internal pure returns (bool) {
         return a >= b ? a - b <= limit : b - a <= limit;
     }
 
-    /// @dev Compare the TWAP with a price that does not come from the pool. Fails closed on stale feeds, on answers from
+    /// @dev Compare a pool tick with a price that does not come from the pool. Fails closed on stale feeds, on answers from
     ///      before the last sequencer status change, and until one full TWAP window after recovery. Ages are L2 block
     ///      time: blocks produced while the chain catches up after a stall can look fresh. Keepers must not send when
     ///      the chain head lags real time.
@@ -815,7 +832,7 @@ contract AeroRebalancer {
 
         // Mint-side mins should match the pool state NPM will actually use after the balancing swap.
         (uint160 spotSqrtX96,,,,,) = ICLPool(POOL).slot0();
-        uint160 mintSqrtX96 = _clampSqrtToRange(spotSqrtX96, ctx.newSqrtA, ctx.newSqrtB);
+        uint160 mintSqrtX96 = spotSqrtX96;
         uint128 expectedL = LiquidityAmounts.getLiquidityForAmounts(mintSqrtX96, ctx.newSqrtA, ctx.newSqrtB, b0, b1);
         if (expectedL == 0) revert InvalidParam();
         (uint256 expA0, uint256 expA1) =
@@ -892,12 +909,6 @@ contract AeroRebalancer {
         (uint256 s0, uint256 s1) = LiquidityAmounts.getAmountsForLiquidity(ctx.sqrtPriceX96, a, b, ctx.oldLiquidity);
         uint256 expected = amount0 ? (t0 < s0 ? t0 : s0) : (t1 < s1 ? t1 : s1);
         return expected * (BPS_DENOM - maxSlippageBps) / BPS_DENOM;
-    }
-
-    function _clampSqrtToRange(uint160 sqrtPriceX96, uint160 sqrtA, uint160 sqrtB) internal pure returns (uint160) {
-        if (sqrtPriceX96 < sqrtA) return sqrtA;
-        if (sqrtPriceX96 >= sqrtB) return sqrtB - 1;
-        return sqrtPriceX96;
     }
 
     function _validateTwapWindow(ICLPool poolI, uint32 window) internal view {
@@ -1035,7 +1046,7 @@ contract AeroRebalancer {
             }
         }
 
-        uint160 mintSqrtX96 = _clampSqrtToRange(sqrtPriceX96, ctx.newSqrtA, ctx.newSqrtB);
+        uint160 mintSqrtX96 = sqrtPriceX96;
         if (LiquidityAmounts.getLiquidityForAmounts(mintSqrtX96, ctx.newSqrtA, ctx.newSqrtB, sim0, sim1) == 0) {
             r.reason = InvalidParam.selector;
             return r;

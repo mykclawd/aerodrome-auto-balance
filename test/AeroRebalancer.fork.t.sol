@@ -340,15 +340,23 @@ contract AeroRebalancerForkTest is Test {
     // Audit 1335 M-1: the market moves, the TWAP lags, and a keeper pushes spot back onto the stale TWAP in its own
     // transaction before calling rebalance. Spot-only gates pass; the recent mean does not.
     function test_keeperCannotRebalanceAtStaleTwap() public {
-        _staleTwap(45, 60);
+        _staleTwap(45, 60, 0);
     }
 
     // Audit 1336 M-1: a move only two seconds old barely shows in a 30-second mean.
     function test_keeperCannotRebalanceSecondsAfterMove() public {
-        _staleTwap(2, 60);
+        _staleTwap(2, 60, 0);
     }
 
-    function _staleTwap(uint256 age, int24 move) internal {
+    // Audit 1338 M-1: the push lands in the last block of one second and the rebalance in the first of the next.
+    function test_keeperCannotRebalanceAcrossSecondBoundary() public {
+        _staleTwap(5, 38, 1);
+        _staleTwap(2, 60, 1);
+        _staleTwap(1, 60, 4);
+        _staleTwap(1, 60, 20);
+    }
+
+    function _staleTwap(uint256 age, int24 move, uint256 held) internal {
         vm.skip(!forkAvailable);
         vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
         safe = new MinimalSafe();
@@ -364,12 +372,13 @@ contract AeroRebalancerForkTest is Test {
         assertTrue(mod.previewRebalance().canRebalance, "calm baseline");
 
         _swap(CBBTC, 1000e8, TickMath.getSqrtRatioAtTick(t0 + move));
-        vm.warp(block.timestamp + age);
+        vm.warp(vm.getBlockTimestamp() + age);
         (, int24 moved,,,,) = ICLPool(POOL).slot0();
         assertGe(moved, t0 + move - 1, "market moved");
         _swap(WETH, 100_000e18, start); // keeper's own push, same block as the rebalance
         (, int24 back,,,,) = ICLPool(POOL).slot0();
         assertLe(back, t0 + 1, "spot parked on stale TWAP");
+        if (held != 0) vm.warp(vm.getBlockTimestamp() + held);
 
         assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
         vm.prank(keeper, keeper);
@@ -471,6 +480,10 @@ contract AeroRebalancerForkTest is Test {
             (, int24 t1,,,,) = ICLPool(POOL).slot0();
             assertLt(t1, t0 - 2, "price moved");
             assertFalse(mod.previewRebalance().canRebalance, "blocked in the same second");
+            for (uint256 k = 0; k < 4; ++k) {
+                vm.warp(vm.getBlockTimestamp() + 1);
+                assertFalse(mod.previewRebalance().canRebalance, "blocked until held");
+            }
             vm.warp(vm.getBlockTimestamp() + 2);
         }
         assertTrue(mod.previewRebalance().canRebalance, "eligible");

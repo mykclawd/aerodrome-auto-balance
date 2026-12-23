@@ -12,7 +12,7 @@ import {AeroRebalancer} from "../src/AeroRebalancer.sol";
 ///           SAFE_ADDRESS      (required) Safe that owns the position and enables this module
 ///           REWARD_MODE       (optional) "aero" (default; stake in gauge, earn AERO) or "fees" (unstaked, earn swap fees)
 ///         Pass the deployer key on the CLI (`--private-key`, `--keystore`, `--ledger`); never in `.env`.
-///         After deploy, Safe owners must call `Safe.enableModule(<module>)` and `module.setCurrentTokenId(<nft>)`.
+///         After deploy, Safe owners must call `Safe.enableModule(<module>)`, `module.setKeeper(<keeper>, true)` and `module.setCurrentTokenId(<nft>)`.
 contract DeployAeroRebalancer is Script {
     address internal constant POOL = 0xeC3c3755b9DED4a2960ef50C9b48C1694CE274C2;
     address internal constant GAUGE = 0xAbb3fb6659e05847631896cB87A6D1b8bc0c6D8C;
@@ -41,7 +41,7 @@ contract DeployAeroRebalancer is Script {
             swapRouter: SWAP_ROUTER,
             stakeInGauge: staked,
             twapWindow: 600, // 10 min
-            maxTickDeviation: 20, // ~0.2% spot vs TWAP
+            maxTickDeviation: 20, // start within 10 ticks of TWAP, end within 20
             maxSlippageBps: 50, // 0.5% on swap / mint / withdraw mins
             maxRebalanceLossBps: 30, // 0.30% maximum loss
             feed0: ETH_USD,
