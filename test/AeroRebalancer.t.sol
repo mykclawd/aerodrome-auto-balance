@@ -32,6 +32,8 @@ contract AeroRebalancerTest is Test {
         vm.etch(safe, address(new MinimalSafe()).code);
         mod = _deploy();
         MinimalSafe(payable(safe)).enableModule(address(mod));
+        vm.mockCall(token0, abi.encodeWithSelector(IERC20Minimal.allowance.selector), abi.encode(uint256(0)));
+        vm.mockCall(token1, abi.encodeWithSelector(IERC20Minimal.allowance.selector), abi.encode(uint256(0)));
 
         vm.prank(safe);
         mod.setKeeper(address(this), true);
@@ -278,17 +280,17 @@ contract AeroRebalancerTest is Test {
 
     function test_requestRedeploy_gate() public {
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
-        mod.requestRedeploy(true);
+        mod.requestRedeploy(1 hours);
         vm.prank(safe);
         vm.expectRevert(AeroRebalancer.TokenIdUnset.selector);
-        mod.requestRedeploy(true);
+        mod.requestRedeploy(1 hours);
 
         gaugeMock.setPenalty(150, 1_000_000); // next check after the entry gate, so it marks a passed gate
         _setValidPosition(1, -1000, 1000, 1e18);
         _setValidPosition(2, -1000, 1000, 1e18);
         vm.startPrank(safe);
         mod.setCurrentTokenId(1);
-        mod.requestRedeploy(true);
+        mod.requestRedeploy(1 hours);
         vm.stopPrank();
         int24 limit = mod.effectiveDeviation() / 2;
         assertEq(limit, 12);
@@ -304,20 +306,108 @@ contract AeroRebalancerTest is Test {
         }
 
         vm.prank(safe);
-        mod.requestRedeploy(false);
+        mod.requestRedeploy(0);
         assertEq(mod.previewRebalance().reason, AeroRebalancer.InRange.selector);
 
         // registering another position drops an outstanding request
         vm.startPrank(safe);
-        mod.requestRedeploy(true);
+        mod.requestRedeploy(1 hours);
         mod.setCurrentTokenId(2);
         vm.stopPrank();
-        assertFalse(mod.redeployRequested());
+        assertEq(mod.redeployValidUntil(), 0);
+    }
+
+    function _ready() internal {
+        gaugeMock.setPenalty(150, 1_000_000); // checked right after the oracle gate, so it marks a passed gate
+        _setValidPosition(1, -1000, 1000, 1e18);
+        vm.prank(safe);
+        mod.setCurrentTokenId(1);
+        pool.setSlot0(TickMath.getSqrtRatioAtTick(0), 0);
+        pool.setTickCumulatives(0, 0);
+    }
+
+    function test_recentMeanMustAgreeWithTwap() public {
+        _ready();
+        vm.prank(safe);
+        mod.requestRedeploy(1 hours);
+        for (int24 side = -1; side <= 1; side += 2) {
+            pool.setRecentTick(side * 13); // spot sits exactly on TWAP, but the market has been elsewhere
+            assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
+            vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+            mod.rebalance(block.timestamp);
+            pool.setRecentTick(side * 12);
+            assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
+        }
+        // the ordinary out-of-range path is covered too
+        pool.setSlot0(TickMath.getSqrtRatioAtTick(1500), 1500);
+        pool.setTickCumulatives(0, 1500 * 600);
+        pool.setRecentTick(1487);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
+        pool.setRecentTick(1500);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
+    }
+
+    function test_redeployRequestExpiresAndClears() public {
+        _ready();
+        vm.warp(1_000_000);
+        vm.startPrank(safe);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.requestRedeploy(1 days + 1);
+        mod.requestRedeploy(100);
+        vm.warp(1_000_100);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
+        vm.warp(1_000_101);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.InRange.selector);
+
+        mod.requestRedeploy(100);
+        mod.setTargetWidth(200);
+        assertEq(mod.redeployValidUntil(), 0);
+        mod.requestRedeploy(100);
+        mod.setUseAllBalances(true);
+        assertEq(mod.redeployValidUntil(), 0);
+        mod.requestRedeploy(100);
+        mod.pause();
+        assertEq(mod.redeployValidUntil(), 0);
+        vm.stopPrank();
+    }
+
+    function test_parameterBounds() public {
+        vm.startPrank(safe);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setTwapWindow(1801);
+        pool.increaseObservationCardinalityNext(900);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setTwapWindow(900); // needs more observation slots than seconds
+        mod.setTwapWindow(899);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setMaxTickDeviation(3);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setMaxSlippageBps(7);
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.setMaxRebalanceLossBps(4);
+        vm.stopPrank();
+    }
+
+    function test_dustSwapIsSkipped() public {
+        AeroRebalancerHarness h = _deployHarness(safe, address(pool), address(gaugeMock), address(npm));
+        AeroRebalancer.RebalanceCtx memory ctx;
+        ctx.sqrtPriceX96 = TickMath.getSqrtRatioAtTick(0);
+        ctx.twapSqrtX96 = ctx.sqrtPriceX96;
+        ctx.newSqrtA = TickMath.getSqrtRatioAtTick(-300);
+        ctx.newSqrtB = TickMath.getSqrtRatioAtTick(300);
+        (bool swap_,,,) = h.exposedRangeRatioSwap(ctx, 10_000, 10_300); // 150 raw units: fee rounding breaks minOut
+        assertFalse(swap_);
+        (swap_,,,) = h.exposedRangeRatioSwap(ctx, 10_300, 10_000);
+        assertFalse(swap_);
+        (swap_,,,) = h.exposedRangeRatioSwap(ctx, 1e12, 1e12 + 1e8); // 0.5 bp of capital
+        assertFalse(swap_);
+        (swap_,,,) = h.exposedRangeRatioSwap(ctx, 1e12, 1.01e12);
+        assertTrue(swap_);
     }
 
     function test_setters_revertWhenNotSafe() public {
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
-        mod.setTwapWindow(60);
+        mod.setTwapWindow(300);
 
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
         mod.setKeeper(address(0xBEEF), true);
@@ -374,7 +464,7 @@ contract AeroRebalancerTest is Test {
         pool.increaseObservationCardinalityNext(1);
         vm.prank(safe);
         vm.expectRevert(AeroRebalancer.InvalidParam.selector);
-        mod.setTwapWindow(120);
+        mod.setTwapWindow(300);
     }
 
     function test_setCurrentTokenId_rejectsZero() public {
@@ -772,7 +862,7 @@ contract AeroRebalancerTest is Test {
 
     function test_constructor_revertsOnTwapWindowBelowMinimum() public {
         AeroRebalancer.ConstructorParams memory p = _params(address(pool), address(gaugeMock), true);
-        p.twapWindow = 59;
+        p.twapWindow = 299;
         AeroRebalancer.ConstructorParams memory wp = p;
         _wire(wp.pool, wp.gauge, wp.npm);
         vm.expectRevert(AeroRebalancer.InvalidParam.selector);
@@ -857,7 +947,7 @@ contract AeroRebalancerHarness is AeroRebalancer {
 
     function exposedRangeRatioSwap(RebalanceCtx memory ctx, uint256 b0, uint256 b1)
         external
-        pure
+        view
         returns (bool shouldSwap, bool zeroForOne, uint256 amountIn, uint256 expectedOut)
     {
         return _rangeRatioSwap(ctx, b0, b1);

@@ -8,6 +8,7 @@ import {MinimalSafe} from "./mocks/MinimalSafe.sol";
 import {ICLPool} from "../src/interfaces/ICLPool.sol";
 import {ICLGauge} from "../src/interfaces/ICLGauge.sol";
 import {INonfungiblePositionManager as INPM} from "../src/interfaces/INonfungiblePositionManager.sol";
+import {TickMath} from "../src/libraries/TickMath.sol";
 import {ISwapRouter} from "../src/interfaces/ISwapRouter.sol";
 import {IERC20Minimal} from "../src/interfaces/IERC20Minimal.sol";
 
@@ -314,6 +315,55 @@ contract AeroRebalancerForkTest is Test {
         _redeploy(true, 60e18);
     }
 
+    function _swap(address tokenIn, uint256 amount, uint160 limit) internal {
+        deal(tokenIn, address(this), amount, false);
+        IERC20Minimal(tokenIn).approve(SWAP_ROUTER, amount);
+        ISwapRouter(SWAP_ROUTER)
+            .exactInputSingle(
+                ISwapRouter.ExactInputSingleParams(
+                    tokenIn,
+                    tokenIn == WETH ? CBBTC : WETH,
+                    TICK_SPACING,
+                    address(this),
+                    type(uint256).max,
+                    amount,
+                    0,
+                    limit
+                )
+            );
+    }
+
+    // Audit 1335 M-1: the market moves, the TWAP lags, and a keeper pushes spot back onto the stale TWAP in its own
+    // transaction before calling rebalance. Spot-only gates pass; the recent mean does not.
+    function test_keeperCannotRebalanceAtStaleTwap() public {
+        vm.skip(!forkAvailable);
+        vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
+        safe = new MinimalSafe();
+        AeroRebalancer mod = _deploy(false);
+        (uint256 id,,) = _mint(-50, 50, 1e18, 1e7);
+        vm.startPrank(address(safe));
+        mod.setCurrentTokenId(id);
+        mod.setMaxSlippageBps(50);
+        mod.setMaxTickDeviation(20);
+        mod.requestRedeploy(1 days);
+        vm.stopPrank();
+        (uint160 start, int24 t0,,,,) = ICLPool(POOL).slot0();
+        assertTrue(mod.previewRebalance().canRebalance, "calm baseline");
+
+        _swap(CBBTC, 1000e8, TickMath.getSqrtRatioAtTick(t0 + 60));
+        vm.warp(block.timestamp + 45);
+        (, int24 moved,,,,) = ICLPool(POOL).slot0();
+        assertGe(moved, t0 + 59, "market moved");
+        _swap(WETH, 100_000e18, start); // keeper's own push, same block as the rebalance
+        (, int24 back,,,,) = ICLPool(POOL).slot0();
+        assertLe(back, t0 + 1, "spot parked on stale TWAP");
+
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
+        vm.prank(keeper);
+        vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+        mod.rebalance(type(uint256).max);
+    }
+
     function _redeploy(bool staked, uint256 push) internal {
         vm.skip(!forkAvailable);
         vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
@@ -337,9 +387,9 @@ contract AeroRebalancerForkTest is Test {
 
         vm.prank(keeper);
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
-        mod.requestRedeploy(true);
+        mod.requestRedeploy(1 hours);
         vm.prank(address(safe));
-        mod.requestRedeploy(true);
+        mod.requestRedeploy(1 hours);
         if (staked) {
             assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
             vm.roll(block.number + 200);
@@ -361,7 +411,7 @@ contract AeroRebalancerForkTest is Test {
         vm.prank(keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(dl);
         _assertCentered(mod, ctx, 600);
-        assertFalse(mod.redeployRequested(), "one shot");
+        assertEq(mod.redeployValidUntil(), 0, "one shot");
         assertLt(IERC20Minimal(WETH).balanceOf(address(safe)), 2e16, "deposit deployed");
 
         vm.warp(block.timestamp + 601);

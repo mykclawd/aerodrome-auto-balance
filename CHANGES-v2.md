@@ -56,8 +56,14 @@ See the "Audit log" section below (appended as each onedollaraudit.com report is
 - Entry and preview allow only half the deviation band in the direction of the expected swap (10 ticks at defaults), leaving headroom within the unchanged 20-tick post-swap limit. Extreme impact still reverts deliberately. Simulate before submitting.
 - Use a dedicated keeper, monitor budget and idle funds, and review pending transactions before resetting. Do not automate resets. Verify dependencies and build artifacts before deployment.
 
-## Dedicated-vault configuration (PR 2, unaudited until noted below)
+## Dedicated-vault configuration (PR 2)
 
 - `setTargetWidth`, `setCooldown` and `setUseAllBalances` are Safe-only settings, so width and capital use change without a new deployment. Width floor is 50 ticks: below that the range is too close to the deviation gate to mint reliably, and 30-day replays lost most at narrow widths.
-- `requestRedeploy(true)` allows one rebalance while the position is still in range. At wide settings price may not leave the range for weeks, which would otherwise delay a new width, a deposit or leftovers. It replaces only the exit condition; spot must be within half the effective deviation of TWAP both ways, and every other check still applies.
+- `requestRedeploy(ttl)` allows one rebalance while the position is still in range. At wide settings price may not leave the range for weeks, which would otherwise delay a new width, a deposit or leftovers. It replaces only the exit condition; spot must be within half the effective deviation of TWAP both ways, and every other check still applies.
 - Withdrawal minimums now use the lower of the spot and TWAP amounts. In range the token mix moves with every tick, so a TWAP-only minimum rejects honest withdrawals. The out-of-range path is unchanged because both prices sit on the same side.
+
+### Audit 1335 (ccd73a2): 0 critical, 0 high, 1 medium, 9 low
+
+- **M-1 fixed.** All price gates read spot inside the caller's transaction, so a hostile keeper could push spot back onto a lagging TWAP and make the Safe trade at the stale price without the loss budget noticing. A 30-second mean must now agree with the TWAP as well. Covered by a fork test that performs the push and a unit test of the exact boundary.
+- **Fixed:** L-1 (request expires, is cleared by configuration changes, only waives the exit conditions), L-2 and I-11 (TWAP window 300 to 1,800 s everywhere), L-3 (more observation slots than window seconds; the pool can store one per second), L-4 (dust swaps skipped), L-5 (documentation), L-8 (floors: 4 ticks, 8 bps slippage, 5 bps loss), I-1 (preview sizes at spot), I-3 (comment), I-5 (budget checked first), I-7 (allowances checked when registering), I-13 (post-swap gate also keyed on output).
+- **Accepted:** L-6 (outages) is a keeper rule, since the keeper already refuses to act when an independent price disagrees; L-7 (oversized one-sided deposits) is documented and far above this vault's size; L-9 is handled by deploying with no keepers; I-2, I-4, I-6, I-8, I-9, I-10, I-12 are documented trade-offs or not reachable on Base.

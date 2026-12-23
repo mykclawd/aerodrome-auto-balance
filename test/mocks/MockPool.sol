@@ -21,7 +21,7 @@ contract MockPool {
         token1 = _token1;
         tickSpacing = _tickSpacing;
         gauge = _gauge;
-        observationCardinality = 100;
+        observationCardinality = 2000;
     }
 
     function setSlot0(uint160 _sqrt, int24 _tick) external {
@@ -38,7 +38,16 @@ contract MockPool {
         return (sqrtPriceX96, tick, 0, observationCardinality, observationCardinality, true);
     }
 
-    function observe(uint32[] calldata)
+    bool internal recentSet;
+    int24 internal recentTick;
+
+    /// @dev Make the 30-second mean differ from the long TWAP. Unset, both agree.
+    function setRecentTick(int24 t) external {
+        recentSet = true;
+        recentTick = t;
+    }
+
+    function observe(uint32[] calldata ago)
         external
         view
         returns (int56[] memory tickCumulatives, uint160[] memory slpcX128)
@@ -46,6 +55,11 @@ contract MockPool {
         tickCumulatives = new int56[](2);
         tickCumulatives[0] = tickCumulativeAtWindowStart;
         tickCumulatives[1] = tickCumulativeNow;
+        if (ago[0] == 30) {
+            // cumulatives in tests describe a 600-second window
+            int56 mean = recentSet ? int56(recentTick) : (tickCumulativeNow - tickCumulativeAtWindowStart) / 600;
+            tickCumulatives[1] = tickCumulatives[0] + mean * 30;
+        }
         slpcX128 = new uint160[](2);
     }
 

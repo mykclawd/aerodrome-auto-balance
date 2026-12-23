@@ -38,7 +38,14 @@ contract AeroRebalancer is ReentrancyGuard {
     uint16 public constant MAX_ALLOWED_SLIPPAGE_BPS = 500;
     uint16 public constant MAX_ALLOWED_LOSS_BPS = 100;
     int24 public constant MAX_ALLOWED_TICK_DEVIATION = 1000;
-    uint32 public constant MIN_TWAP_WINDOW = 60;
+    uint32 public constant MIN_TWAP_WINDOW = 300;
+    uint32 public constant MAX_TWAP_WINDOW = 1800;
+    /// @dev Short mean that must agree with the TWAP. A swap in the caller's own transaction cannot move it.
+    uint32 public constant RECENT_WINDOW = 30;
+    int24 public constant MIN_TICK_DEVIATION = 4;
+    uint16 public constant MIN_SLIPPAGE_BPS = 8;
+    uint16 public constant MIN_LOSS_BPS = 5;
+    uint32 public constant MAX_REDEPLOY_TTL = 1 days;
 
     /* -------------------------------------------------------------------------- */
     /*                                  Immutables                                 */
@@ -80,9 +87,9 @@ contract AeroRebalancer is ReentrancyGuard {
     /// @notice Width (in ticks) used for the next minted range. 0 keeps the current position's width.
     int24 public targetWidth;
     bool public useAllBalances;
-    /// @notice One-shot Safe request to rebalance even while the position is still in range.
-    bool public redeployRequested;
-    event RedeployRequestSet(bool requested);
+    /// @notice Last timestamp at which a one-shot Safe redeploy request may be used; 0 when there is none.
+    uint64 public redeployValidUntil;
+    event RedeployRequestSet(uint64 validUntil);
     event UseAllBalancesSet(bool enabled);
     /// @notice Minimum seconds between successful rebalances.
     uint32 public cooldown;
@@ -179,9 +186,10 @@ contract AeroRebalancer is ReentrancyGuard {
             revert ZeroAddress();
         }
         if (
-            p.twapWindow < MIN_TWAP_WINDOW || p.twapWindow > MAX_COOLDOWN || p.maxSlippageBps > MAX_ALLOWED_SLIPPAGE_BPS
-                || p.maxRebalanceLossBps > MAX_ALLOWED_LOSS_BPS || p.maxTickDeviation < 0
-                || p.maxTickDeviation > MAX_ALLOWED_TICK_DEVIATION
+            p.twapWindow < MIN_TWAP_WINDOW || p.twapWindow > MAX_TWAP_WINDOW
+                || p.maxSlippageBps > MAX_ALLOWED_SLIPPAGE_BPS || p.maxRebalanceLossBps > MAX_ALLOWED_LOSS_BPS
+                || p.maxTickDeviation < MIN_TICK_DEVIATION || p.maxSlippageBps < MIN_SLIPPAGE_BPS
+                || p.maxRebalanceLossBps < MIN_LOSS_BPS || p.maxTickDeviation > MAX_ALLOWED_TICK_DEVIATION
         ) {
             revert InvalidParam();
         }
@@ -269,13 +277,15 @@ contract AeroRebalancer is ReentrancyGuard {
                 || (tickLower % TICK_SPACING) != 0 || (tickUpper % TICK_SPACING) != 0
         ) revert ConfigMismatch();
         _requireCustody(newId);
-        _setRedeployRequested(false); // a request belongs to the position it was made for
+        if (!_allowancesClear()) revert StaleApproval();
+        _setRedeploy(0); // a request belongs to the position it was made for
         emit CurrentTokenIdSet(currentTokenId, newId);
         currentTokenId = newId;
     }
 
     /// @notice Opt a dedicated Safe into using all current and future pool-token balances.
     function setUseAllBalances(bool enabled) external onlySafe {
+        _setRedeploy(0);
         useAllBalances = enabled;
         emit UseAllBalancesSet(enabled);
     }
@@ -286,22 +296,26 @@ contract AeroRebalancer is ReentrancyGuard {
         if (newWidth != 0 && (newWidth < MIN_WIDTH || newWidth > MAX_WIDTH || newWidth % TICK_SPACING != 0)) {
             revert InvalidParam();
         }
+        _setRedeploy(0);
         emit TargetWidthSet(targetWidth, newWidth);
         targetWidth = newWidth;
     }
 
-    /// @notice Ask for one rebalance without waiting for price to leave the range, so a new width, a deposit or
-    ///         leftovers take effect promptly. Consumed by the next successful rebalance. Every other check
-    ///         (pause, cooldown, gauge penalty, oracle deviation, slippage, loss limits) still applies.
-    function requestRedeploy(bool requested) external onlySafe {
-        if (requested && currentTokenId == 0) revert TokenIdUnset();
-        _setRedeployRequested(requested);
+    /// @notice Allow one rebalance within `ttl` seconds without waiting for a TWAP-confirmed exit from the range, so a
+    ///         new width takes effect promptly. Deposits and leftovers are included only with `useAllBalances`.
+    ///         `ttl` 0 cancels. Every other check (pause, cooldown, gauge penalty, oracle agreement, slippage, loss
+    ///         limits) still applies. Changing the width or balance mode, pausing, registering a position or a
+    ///         successful rebalance clears it, so make this the last call of a configuration batch.
+    function requestRedeploy(uint32 ttl) external onlySafe {
+        if (ttl > MAX_REDEPLOY_TTL) revert InvalidParam();
+        if (ttl != 0 && currentTokenId == 0) revert TokenIdUnset();
+        _setRedeploy(ttl == 0 ? 0 : uint64(block.timestamp) + ttl);
     }
 
-    function _setRedeployRequested(bool requested) internal {
-        if (redeployRequested == requested) return;
-        redeployRequested = requested;
-        emit RedeployRequestSet(requested);
+    function _setRedeploy(uint64 validUntil) internal {
+        if (redeployValidUntil == validUntil) return;
+        redeployValidUntil = validUntil;
+        emit RedeployRequestSet(validUntil);
     }
 
     /// @notice Set the minimum time between successful rebalances. Does not shorten a cooldown already running.
@@ -312,26 +326,26 @@ contract AeroRebalancer is ReentrancyGuard {
     }
 
     function setTwapWindow(uint32 newWindow) external onlySafe {
-        if (newWindow < MIN_TWAP_WINDOW) revert InvalidParam();
+        if (newWindow < MIN_TWAP_WINDOW || newWindow > MAX_TWAP_WINDOW) revert InvalidParam();
         _validateTwapWindow(ICLPool(POOL), newWindow);
         emit TwapWindowSet(twapWindow, newWindow);
         twapWindow = newWindow;
     }
 
     function setMaxTickDeviation(int24 newDeviation) external onlySafe {
-        if (newDeviation < 0 || newDeviation > MAX_ALLOWED_TICK_DEVIATION) revert InvalidParam();
+        if (newDeviation < MIN_TICK_DEVIATION || newDeviation > MAX_ALLOWED_TICK_DEVIATION) revert InvalidParam();
         emit MaxTickDeviationSet(maxTickDeviation, newDeviation);
         maxTickDeviation = newDeviation;
     }
 
     function setMaxSlippageBps(uint16 newBps) external onlySafe {
-        if (newBps > MAX_ALLOWED_SLIPPAGE_BPS) revert InvalidParam();
+        if (newBps < MIN_SLIPPAGE_BPS || newBps > MAX_ALLOWED_SLIPPAGE_BPS) revert InvalidParam();
         emit MaxSlippageBpsSet(maxSlippageBps, newBps);
         maxSlippageBps = newBps;
     }
 
     function setMaxRebalanceLossBps(uint16 newBps) external onlySafe {
-        if (newBps > MAX_ALLOWED_LOSS_BPS) revert InvalidParam();
+        if (newBps < MIN_LOSS_BPS || newBps > MAX_ALLOWED_LOSS_BPS) revert InvalidParam();
         emit MaxRebalanceLossBpsSet(maxRebalanceLossBps, newBps);
         maxRebalanceLossBps = newBps;
     }
@@ -343,6 +357,7 @@ contract AeroRebalancer is ReentrancyGuard {
     }
 
     function pause() external onlySafe {
+        _setRedeploy(0);
         paused = true;
         emit PausedSet(true);
     }
@@ -385,6 +400,7 @@ contract AeroRebalancer is ReentrancyGuard {
         if (deadline < block.timestamp) revert InvalidParam();
         if (!isModuleEnabled()) revert ModuleDisabled();
 
+        if (lossUsedPpm >= LOSS_LIMIT_BPS * 100) revert LossBudget();
         if (block.timestamp < nextRebalanceAt) revert Cooldown();
         nextRebalanceAt = block.timestamp + cooldown;
         ctx.tokenId = currentTokenId;
@@ -451,7 +467,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
         // A large swap can change the mix required by the original target.
         // Recenter at the observed tick, but never relax the oracle or width guards.
-        if (ctx.swapIn != 0) {
+        if (ctx.swapIn != 0 || ctx.swapOut != 0) {
             (, int24 afterTick,,,,) = ICLPool(POOL).slot0();
             int24 distance = afterTick > ctx.twapTick ? afterTick - ctx.twapTick : ctx.twapTick - afterTick;
             if (distance > effectiveDeviation()) revert TwapDeviation();
@@ -476,7 +492,7 @@ contract AeroRebalancer is ReentrancyGuard {
         _enforcePostInvariants(ctx);
         _chargeLoss(ctx.valueBefore, ctx.valueAfter);
 
-        _setRedeployRequested(false);
+        _setRedeploy(0);
         emit CurrentTokenIdSet(ctx.tokenId, ctx.newTokenId);
         currentTokenId = ctx.newTokenId;
 
@@ -521,11 +537,21 @@ contract AeroRebalancer is ReentrancyGuard {
 
     function _checkTwapAndOutOfRange(RebalanceCtx memory ctx) internal view {
         ctx.twapTick = OracleLibrary.consult(POOL, twapWindow);
+        if (!_marketCalm(ctx.twapTick)) revert TwapDeviation();
         bytes4 reason = _entryReason(ctx.currentTick, ctx.twapTick, ctx.oldLower, ctx.oldUpper);
         if (reason == InRange.selector) revert InRange();
         if (reason == TwapDeviation.selector) revert TwapDeviation();
         if (reason == UnconfirmedExit.selector) revert UnconfirmedExit();
         ctx.twapSqrtX96 = TickMath.getSqrtRatioAtTick(ctx.twapTick);
+    }
+
+    /// @dev Spot is set by whoever trades last, including the caller earlier in this transaction, so on its own it
+    ///      cannot show that the market agrees with the TWAP. Require a recent mean to agree as well; otherwise the
+    ///      Safe could be made to trade at a stale TWAP price that the loss limits, also valued at TWAP, never see.
+    function _marketCalm(int24 avg) internal view returns (bool) {
+        int24 gap = OracleLibrary.consult(POOL, RECENT_WINDOW) - avg;
+        int24 limit = effectiveDeviation() / 2;
+        return gap >= -limit && gap <= limit;
     }
 
     /// @dev Why a rebalance may not start now, or 0 if it may. Shared by `rebalance` and `previewRebalance`.
@@ -536,7 +562,8 @@ contract AeroRebalancer is ReentrancyGuard {
         else if (!_confirmedExit(spot, avg, lower, upper)) reason = UnconfirmedExit.selector;
         // A Safe request replaces the exit condition, never the oracle check. With no exit side to imply the swap
         // direction, spot must be close to TWAP both ways. A normally eligible rebalance is never delayed by it.
-        if (reason != bytes4(0) && redeployRequested) {
+        if ((reason == InRange.selector || reason == UnconfirmedExit.selector) && block.timestamp <= redeployValidUntil)
+        {
             int24 limit = effectiveDeviation() / 2;
             int24 move = spot - avg;
             reason = move >= -limit && move <= limit ? bytes4(0) : TwapDeviation.selector;
@@ -637,7 +664,7 @@ contract AeroRebalancer is ReentrancyGuard {
 
     function _rangeRatioSwap(RebalanceCtx memory ctx, uint256 b0, uint256 b1)
         internal
-        pure
+        view
         returns (bool shouldSwap, bool zeroForOne, uint256 amountIn, uint256 expectedOut)
     {
         (uint256 ref0, uint256 ref1) =
@@ -654,6 +681,7 @@ contract AeroRebalancer is ReentrancyGuard {
         uint256 target1 = FullMath.mulDiv(totalIn1, ref1, totalRefIn1);
         if (b1 > target1) {
             amountIn = b1 - target1;
+            if (_isDust(amountIn, amountIn, totalIn1)) return (false, false, 0, 0);
             expectedOut = _token1ToToken0(amountIn, ctx.twapSqrtX96);
             return (expectedOut > 0, false, amountIn, expectedOut);
         }
@@ -661,8 +689,15 @@ contract AeroRebalancer is ReentrancyGuard {
         uint256 missing1 = target1 - b1;
         amountIn = _token1ToToken0(missing1, ctx.twapSqrtX96);
         if (amountIn > b0) amountIn = b0;
+        if (_isDust(amountIn, missing1, totalIn1)) return (false, true, 0, 0);
         expectedOut = _token0ToToken1(amountIn, ctx.twapSqrtX96);
         return (amountIn > 0 && expectedOut > 0, true, amountIn, expectedOut);
+    }
+
+    /// @dev Skip a swap worth under 1 bp of the capital, or so few raw units that the pool's whole-unit fee rounding
+    ///      alone would break the slippage minimum and revert the rebalance.
+    function _isDust(uint256 amountIn, uint256 valueIn1, uint256 totalIn1) internal view returns (bool) {
+        return valueIn1 * BPS_DENOM < totalIn1 || amountIn * maxSlippageBps < 2 * BPS_DENOM;
     }
 
     /// @dev Exact-input single-pool swap through the Slipstream SwapRouter of the same factory. The router is
@@ -791,9 +826,9 @@ contract AeroRebalancer is ReentrancyGuard {
                 || IERC20Minimal(TOKEN1).allowance(SAFE, SWAP_ROUTER) != 0);
     }
 
-    /// @dev Withdrawal minimum from the lower of the spot and TWAP amounts. Out of range both agree. In range
-    ///      (a requested redeploy) the token mix moves with every tick, so a TWAP-only minimum would reject an
-    ///      honest withdrawal; the spot side is bounded by the oracle deviation gate checked on entry.
+    /// @dev Withdrawal minimum from the lower of the spot and TWAP amounts. The NPM withdraws at the same spot price, so
+    ///      this only guards against an NPM that returns less than the pool state implies. Value is protected by the
+    ///      baseline in `rebalance` (raised to actual proceeds), the oracle checks and the loss limits.
     function _withdrawAmountMin(RebalanceCtx memory ctx, bool amount0) internal view returns (uint256) {
         uint160 a = TickMath.getSqrtRatioAtTick(ctx.oldLower);
         uint160 b = TickMath.getSqrtRatioAtTick(ctx.oldUpper);
@@ -811,10 +846,10 @@ contract AeroRebalancer is ReentrancyGuard {
 
     function _validateTwapWindow(ICLPool poolI, uint32 window) internal view {
         if (window == 0) revert InvalidParam();
-        // Cardinality catches obviously uninitialized or single-observation pools; `consult`
-        // below remains the authoritative check that the requested window has enough history.
+        // The pool stores at most one observation per second, so more slots than seconds guarantees the window stays
+        // readable however busy the pool gets. `consult` checks that the history exists now.
         (,,, uint16 observationCardinality,,) = poolI.slot0();
-        if (observationCardinality < 2) revert InvalidParam();
+        if (observationCardinality <= window) revert InvalidParam();
         OracleLibrary.consult(address(poolI), window);
     }
 
@@ -891,6 +926,10 @@ contract AeroRebalancer is ReentrancyGuard {
         r.twapTick = OracleLibrary.consult(POOL, twapWindow);
         r.reason = _entryReason(currentTick, r.twapTick, oldLower, oldUpper);
         if (r.reason != bytes4(0)) return r;
+        if (!_marketCalm(r.twapTick)) {
+            r.reason = TwapDeviation.selector;
+            return r;
+        }
         if (STAKED && _inPenaltyWindow(tid)) {
             r.reason = PenaltyWindow.selector;
             return r;
@@ -912,9 +951,9 @@ contract AeroRebalancer is ReentrancyGuard {
         ctx.newSqrtA = TickMath.getSqrtRatioAtTick(r.newLower);
         ctx.newSqrtB = TickMath.getSqrtRatioAtTick(r.newUpper);
 
-        // simulate the tokens the position would release, valued at TWAP (before optional Safe contributions)
+        // simulate the tokens the position would release at spot (before optional Safe contributions)
         (uint256 sim0, uint256 sim1) = LiquidityAmounts.getAmountsForLiquidity(
-            ctx.twapSqrtX96, TickMath.getSqrtRatioAtTick(oldLower), TickMath.getSqrtRatioAtTick(oldUpper), oldL
+            ctx.sqrtPriceX96, TickMath.getSqrtRatioAtTick(oldLower), TickMath.getSqrtRatioAtTick(oldUpper), oldL
         );
 
         if (useAllBalances) {
