@@ -3,6 +3,8 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {AeroRebalancer} from "../src/AeroRebalancer.sol";
+import {MockFeed} from "./mocks/MockFeed.sol";
+import {IAggregatorV3} from "../src/interfaces/IAggregatorV3.sol";
 import {MockPool} from "./mocks/MockPool.sol";
 import {MockNPM} from "./mocks/MockNPM.sol";
 import {MockGauge} from "./mocks/MockGauge.sol";
@@ -23,11 +25,21 @@ contract AeroRebalancerTest is Test {
     int24 internal constant TICK_SPACING = 100;
 
     AeroRebalancer internal mod;
+    MockFeed internal feed0;
+    MockFeed internal feed1;
+    address internal sequencer = address(0x5E9);
+    address internal keeperEOA = address(0xE0A);
 
     function setUp() public {
         gaugeMock = new MockGauge();
         pool = new MockPool(token0, token1, TICK_SPACING, address(gaugeMock));
         npm = new MockNPM();
+        vm.warp(100_000);
+        feed0 = new MockFeed(pool);
+        feed1 = new MockFeed(MockPool(address(0)));
+        _sequencer(0, 1);
+        vm.mockCall(token0, abi.encodeWithSelector(IERC20Minimal.decimals.selector), abi.encode(uint8(18)));
+        vm.mockCall(token1, abi.encodeWithSelector(IERC20Minimal.decimals.selector), abi.encode(uint8(18)));
         vm.etch(swapRouter, hex"00");
         vm.etch(safe, address(new MinimalSafe()).code);
         mod = _deploy();
@@ -36,7 +48,15 @@ contract AeroRebalancerTest is Test {
         vm.mockCall(token1, abi.encodeWithSelector(IERC20Minimal.allowance.selector), abi.encode(uint256(0)));
 
         vm.prank(safe);
-        mod.setKeeper(address(this), true);
+        mod.setKeeper(keeperEOA, true);
+    }
+
+    function _sequencer(int256 down, uint256 since) internal {
+        vm.mockCall(
+            sequencer,
+            abi.encodeWithSelector(IAggregatorV3.latestRoundData.selector),
+            abi.encode(uint80(1), down, since, since, uint80(1))
+        );
     }
 
     function _deploy() internal returns (AeroRebalancer) {
@@ -51,7 +71,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         return _create(p);
     }
@@ -108,7 +131,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
 
         AeroRebalancer withKeeper = _create(p);
@@ -129,7 +155,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         AeroRebalancer.ConstructorParams memory wp = p;
         _wire(wp.pool, wp.gauge, wp.npm);
@@ -149,7 +178,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: uint16(501),
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         AeroRebalancer.ConstructorParams memory wp = p;
         _wire(wp.pool, wp.gauge, wp.npm);
@@ -169,7 +201,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: uint16(501)
+            maxRebalanceLossBps: uint16(51),
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         AeroRebalancer.ConstructorParams memory wp = p;
         _wire(wp.pool, wp.gauge, wp.npm);
@@ -189,7 +224,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: int24(1001),
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         AeroRebalancer.ConstructorParams memory wp = p;
         _wire(wp.pool, wp.gauge, wp.npm);
@@ -210,7 +248,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         AeroRebalancer.ConstructorParams memory wp = p;
         _wire(wp.pool, wp.gauge, wp.npm);
@@ -231,7 +272,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         AeroRebalancer.ConstructorParams memory wp = p;
         _wire(wp.pool, wp.gauge, wp.npm);
@@ -280,17 +324,17 @@ contract AeroRebalancerTest is Test {
 
     function test_requestRedeploy_gate() public {
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
-        mod.requestRedeploy(1 hours);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
         vm.prank(safe);
         vm.expectRevert(AeroRebalancer.TokenIdUnset.selector);
-        mod.requestRedeploy(1 hours);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
 
         gaugeMock.setPenalty(150, 1_000_000); // next check after the entry gate, so it marks a passed gate
         _setValidPosition(1, -1000, 1000, 1e18);
         _setValidPosition(2, -1000, 1000, 1e18);
         vm.startPrank(safe);
         mod.setCurrentTokenId(1);
-        mod.requestRedeploy(1 hours);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
         vm.stopPrank();
         int24 limit = mod.effectiveDeviation() / 2;
         assertEq(limit, 12);
@@ -300,6 +344,7 @@ contract AeroRebalancerTest is Test {
             pool.setSlot0(TickMath.getSqrtRatioAtTick(side * (limit + 1)), side * (limit + 1));
             assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
             vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+            vm.prank(keeperEOA, keeperEOA);
             mod.rebalance(block.timestamp);
             pool.setSlot0(TickMath.getSqrtRatioAtTick(side * limit), side * limit);
             assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
@@ -311,7 +356,7 @@ contract AeroRebalancerTest is Test {
 
         // registering another position drops an outstanding request
         vm.startPrank(safe);
-        mod.requestRedeploy(1 hours);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
         mod.setCurrentTokenId(2);
         vm.stopPrank();
         assertEq(mod.redeployValidUntil(), 0);
@@ -329,11 +374,12 @@ contract AeroRebalancerTest is Test {
     function test_recentMeanMustAgreeWithTwap() public {
         _ready();
         vm.prank(safe);
-        mod.requestRedeploy(1 hours);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
         for (int24 side = -1; side <= 1; side += 2) {
             pool.setRecentTick(side * 13); // spot sits exactly on TWAP, but the market has been elsewhere
             assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
             vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+            vm.prank(keeperEOA, keeperEOA);
             mod.rebalance(block.timestamp);
             pool.setRecentTick(side * 12);
             assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
@@ -352,23 +398,88 @@ contract AeroRebalancerTest is Test {
         vm.warp(1_000_000);
         vm.startPrank(safe);
         vm.expectRevert(AeroRebalancer.InvalidParam.selector);
-        mod.requestRedeploy(1 days + 1);
-        mod.requestRedeploy(100);
+        mod.requestRedeploy(1_086_401);
+        mod.requestRedeploy(1_000_100);
         vm.warp(1_000_100);
         assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
         vm.warp(1_000_101);
         assertEq(mod.previewRebalance().reason, AeroRebalancer.InRange.selector);
 
-        mod.requestRedeploy(100);
+        mod.requestRedeploy(1_000_200);
         mod.setTargetWidth(200);
         assertEq(mod.redeployValidUntil(), 0);
-        mod.requestRedeploy(100);
+        mod.requestRedeploy(1_000_200);
         mod.setUseAllBalances(true);
         assertEq(mod.redeployValidUntil(), 0);
-        mod.requestRedeploy(100);
+        mod.requestRedeploy(1_000_200);
+        mod.setMaxSlippageBps(60);
+        assertEq(mod.redeployValidUntil(), 0);
+        mod.requestRedeploy(1_000_200);
+        mod.setKeeper(address(0xBEEF), true);
+        assertEq(mod.redeployValidUntil(), 0);
+        mod.requestRedeploy(1_000_200);
         mod.pause();
         assertEq(mod.redeployValidUntil(), 0);
+        vm.expectRevert(AeroRebalancer.IsPaused.selector);
+        mod.requestRedeploy(1_000_200);
+        mod.unpause();
+        vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        mod.requestRedeploy(1_000_101); // already expired when executed
         vm.stopPrank();
+    }
+
+    function test_lastSecondMustAgreeWithTwap() public {
+        _ready();
+        vm.prank(safe);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
+        pool.setRecentTick(0);
+        pool.setLastTick(13);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
+        pool.setLastTick(-12);
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
+    }
+
+    function test_referencePrice() public {
+        _ready();
+        vm.prank(safe);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
+        bytes4 bad = AeroRebalancer.BadReference.selector;
+        bytes4 ok = AeroRebalancer.PenaltyWindow.selector;
+        feed0.set(1.0039e18, false);
+        assertEq(mod.previewRebalance().reason, ok);
+        feed0.set(1.0042e18, false);
+        assertEq(mod.previewRebalance().reason, bad);
+        vm.prank(keeperEOA, keeperEOA);
+        vm.expectRevert(bad);
+        mod.rebalance(block.timestamp);
+        feed0.set(0.9958e18, false);
+        assertEq(mod.previewRebalance().reason, bad);
+        feed0.set(1e18, true); // stale
+        assertEq(mod.previewRebalance().reason, bad);
+        feed0.set(-1, false);
+        assertEq(mod.previewRebalance().reason, bad);
+        feed0.set(1e18, false);
+        _sequencer(1, 1);
+        assertEq(mod.previewRebalance().reason, bad);
+        _sequencer(0, block.timestamp - 599);
+        assertEq(mod.previewRebalance().reason, bad);
+        _sequencer(0, block.timestamp - 600);
+        assertEq(mod.previewRebalance().reason, ok);
+    }
+
+    function test_keeperMustBePlainEOA() public {
+        _ready();
+        vm.prank(safe);
+        mod.setKeeper(address(this), true);
+        vm.expectRevert(AeroRebalancer.KeeperNotEOA.selector);
+        mod.rebalance(block.timestamp); // contract keeper
+        vm.prank(keeperEOA, address(this));
+        vm.expectRevert(AeroRebalancer.KeeperNotEOA.selector);
+        mod.rebalance(block.timestamp); // routed through another account
+        vm.etch(keeperEOA, hex"ef01000000000000000000000000000000000000000001");
+        vm.prank(keeperEOA, keeperEOA);
+        vm.expectRevert(AeroRebalancer.KeeperNotEOA.selector);
+        mod.rebalance(block.timestamp); // delegated code (EIP-7702)
     }
 
     function test_parameterBounds() public {
@@ -451,7 +562,7 @@ contract AeroRebalancerTest is Test {
     function test_setMaxRebalanceLossBps_rejectsOverflow() public {
         vm.prank(safe);
         vm.expectRevert(AeroRebalancer.InvalidParam.selector);
-        mod.setMaxRebalanceLossBps(uint16(501));
+        mod.setMaxRebalanceLossBps(uint16(51));
     }
 
     function test_setMaxTickDeviation_rejectsOverflow() public {
@@ -528,17 +639,20 @@ contract AeroRebalancerTest is Test {
         mod.pause();
 
         vm.expectRevert(AeroRebalancer.IsPaused.selector);
+        vm.prank(keeperEOA, keeperEOA);
         mod.rebalance(block.timestamp);
     }
 
     function test_rebalance_revertsWhenDeadlineExpired() public {
         vm.warp(100);
         vm.expectRevert(AeroRebalancer.InvalidParam.selector);
+        vm.prank(keeperEOA, keeperEOA);
         mod.rebalance(block.timestamp - 1);
     }
 
     function test_rebalance_revertsWhenTokenIdUnset() public {
         vm.expectRevert(AeroRebalancer.TokenIdUnset.selector);
+        vm.prank(keeperEOA, keeperEOA);
         mod.rebalance(block.timestamp);
     }
 
@@ -550,6 +664,7 @@ contract AeroRebalancerTest is Test {
 
         pool.setSlot0(TickMath.getSqrtRatioAtTick(0), 0);
         vm.expectRevert(AeroRebalancer.InRange.selector);
+        vm.prank(keeperEOA, keeperEOA);
         mod.rebalance(block.timestamp);
     }
 
@@ -563,6 +678,7 @@ contract AeroRebalancerTest is Test {
         pool.setTickCumulatives(0, 0);
 
         vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+        vm.prank(keeperEOA, keeperEOA);
         mod.rebalance(block.timestamp);
     }
 
@@ -794,6 +910,7 @@ contract AeroRebalancerTest is Test {
         pool.setTickCumulatives(0, int56(999) * 600);
         assertEq(mod.previewRebalance().reason, AeroRebalancer.UnconfirmedExit.selector);
         vm.expectRevert(AeroRebalancer.UnconfirmedExit.selector);
+        vm.prank(keeperEOA, keeperEOA);
         mod.rebalance(block.timestamp);
         assertEq(mod.nextRebalanceAt(), 0);
     }
@@ -807,6 +924,7 @@ contract AeroRebalancerTest is Test {
         pool.setTickCumulatives(0, int56(1500) * 600);
 
         vm.expectRevert(AeroRebalancer.PenaltyWindow.selector);
+        vm.prank(keeperEOA, keeperEOA);
         mod.rebalance(block.timestamp);
         assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
 
@@ -820,8 +938,9 @@ contract AeroRebalancerTest is Test {
         MinimalSafe fresh = new MinimalSafe();
         AeroRebalancerHarness h = _deployHarness(address(fresh), address(pool), address(gaugeMock), address(npm));
         vm.prank(address(fresh));
-        h.setKeeper(address(this), true);
+        h.setKeeper(keeperEOA, true);
         vm.expectRevert(AeroRebalancer.ModuleDisabled.selector);
+        vm.prank(keeperEOA, keeperEOA);
         h.rebalance(block.timestamp);
     }
 
@@ -899,7 +1018,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
     }
 
@@ -918,7 +1040,10 @@ contract AeroRebalancerTest is Test {
             twapWindow: 600,
             maxTickDeviation: 50,
             maxSlippageBps: 50,
-            maxRebalanceLossBps: 100
+            maxRebalanceLossBps: 30,
+            feed0: address(feed0),
+            feed1: address(feed1),
+            sequencerFeed: sequencer
         });
         _wire(pool_, gauge_, npm_);
         return new AeroRebalancerHarness(p);
@@ -955,6 +1080,7 @@ contract AeroRebalancerHarness is AeroRebalancer {
 }
 
 contract MockERC20 is IERC20Minimal {
+    uint8 public constant decimals = 18;
     mapping(address => uint256) public balanceOf;
     mapping(address => mapping(address => uint256)) public allowance;
 

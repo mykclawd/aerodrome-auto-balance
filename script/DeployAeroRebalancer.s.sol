@@ -20,6 +20,11 @@ contract DeployAeroRebalancer is Script {
     address internal constant NPM = 0x4857DB576eE0e45F10525eC59527BfD10beeC60b;
     address internal constant SWAP_ROUTER = 0x9Ee35Bf1bd69a03c6F0393582030fCe8Bb93D418;
 
+    // Chainlink on Base
+    address internal constant ETH_USD = 0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70;
+    address internal constant BTC_USD = 0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F;
+    address internal constant SEQUENCER_UPTIME = 0xBCF85224fc0756B9Fa45aA7892530B47e10b6433;
+
     function run() external returns (AeroRebalancer module) {
         address[] memory defaultKeepers = new address[](0);
         return _run(vm.envOr("KEEPER_ADDRESSES", ",", defaultKeepers));
@@ -49,7 +54,10 @@ contract DeployAeroRebalancer is Script {
             twapWindow: 600, // 10 min
             maxTickDeviation: 20, // ~0.2% spot vs TWAP
             maxSlippageBps: 50, // 0.5% on swap / mint / withdraw mins
-            maxRebalanceLossBps: 30 // 0.30% maximum loss
+            maxRebalanceLossBps: 30, // 0.30% maximum loss
+            feed0: ETH_USD,
+            feed1: BTC_USD,
+            sequencerFeed: SEQUENCER_UPTIME
         });
 
         vm.startBroadcast();

@@ -9,6 +9,7 @@ import {ICLPool} from "../src/interfaces/ICLPool.sol";
 import {ICLGauge} from "../src/interfaces/ICLGauge.sol";
 import {INonfungiblePositionManager as INPM} from "../src/interfaces/INonfungiblePositionManager.sol";
 import {TickMath} from "../src/libraries/TickMath.sol";
+import {IAggregatorV3} from "../src/interfaces/IAggregatorV3.sol";
 import {ISwapRouter} from "../src/interfaces/ISwapRouter.sol";
 import {IERC20Minimal} from "../src/interfaces/IERC20Minimal.sol";
 
@@ -52,7 +53,10 @@ contract AeroRebalancerForkTest is Test {
                 twapWindow: 600,
                 maxTickDeviation: 20,
                 maxSlippageBps: 50,
-                maxRebalanceLossBps: 30
+                maxRebalanceLossBps: 30,
+                feed0: 0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70,
+                feed1: 0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F,
+                sequencerFeed: 0xBCF85224fc0756B9Fa45aA7892530B47e10b6433
             })
         );
         safe.enableModule(address(mod));
@@ -126,12 +130,12 @@ contract AeroRebalancerForkTest is Test {
         mod.setCurrentTokenId(oldId);
 
         vm.roll(block.number + 200); // past the gauge's early-unstake penalty window
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
 
         assertEq(mod.previewRebalance().reason, AeroRebalancer.Cooldown.selector);
         vm.expectRevert(AeroRebalancer.Cooldown.selector);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         mod.rebalance(block.timestamp + 5 minutes);
         assertGt(ctx.swapIn, 0, "swap in");
         assertTrue(ICLGauge(GAUGE).stakedContains(address(safe), ctx.newTokenId), "new staked");
@@ -148,7 +152,7 @@ contract AeroRebalancerForkTest is Test {
         mod.setCurrentTokenId(oldId);
 
         vm.roll(block.number + 200);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
 
         assertGt(ctx.swapIn, 0, "swap in");
@@ -166,7 +170,7 @@ contract AeroRebalancerForkTest is Test {
 
         AeroRebalancer.PreviewResult memory r = mod.previewRebalance();
         assertEq(r.reason, AeroRebalancer.PenaltyWindow.selector, "preview penalty");
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         vm.expectRevert(AeroRebalancer.PenaltyWindow.selector);
         mod.rebalance(block.timestamp + 5 minutes);
     }
@@ -182,7 +186,7 @@ contract AeroRebalancerForkTest is Test {
         deal(WETH, address(safe), 3e18, false);
         deal(CBBTC, address(safe), 1e8, false);
 
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
 
         assertEq(INPM(NPM).ownerOf(ctx.newTokenId), address(safe), "nft in safe");
@@ -199,7 +203,7 @@ contract AeroRebalancerForkTest is Test {
         vm.prank(address(safe));
         mod.setCurrentTokenId(oldId);
         vm.roll(block.number + 200);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         vm.expectRevert(AeroRebalancer.InRange.selector);
         mod.rebalance(block.timestamp + 5 minutes);
     }
@@ -220,7 +224,10 @@ contract AeroRebalancerForkTest is Test {
                 twapWindow: 600,
                 maxTickDeviation: 20,
                 maxSlippageBps: 50,
-                maxRebalanceLossBps: 30
+                maxRebalanceLossBps: 30,
+                feed0: 0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70,
+                feed1: 0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F,
+                sequencerFeed: 0xBCF85224fc0756B9Fa45aA7892530B47e10b6433
             })
         );
     }
@@ -251,7 +258,7 @@ contract AeroRebalancerForkTest is Test {
         AeroRebalancer.PreviewResult memory r = mod.previewRebalance();
         assertTrue(r.canRebalance);
         assertFalse(r.zeroForOne);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 300);
         assertGt(ctx.valueBefore, 15e6);
         assertEq(ctx.idle0, 0);
@@ -262,7 +269,7 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function test_configurableWidthStaked() public {
-        _checkWidth(true, 60);
+        _checkWidth(true, 120);
     }
 
     function test_configurableWidthFees() public {
@@ -279,8 +286,8 @@ contract AeroRebalancerForkTest is Test {
         vm.startPrank(address(safe));
         mod.setCurrentTokenId(oldId);
         vm.expectRevert(AeroRebalancer.InvalidParam.selector);
-        mod.setTargetWidth(49);
-        mod.setTargetWidth(50);
+        mod.setTargetWidth(99);
+        mod.setTargetWidth(100);
         mod.setTargetWidth(width);
         mod.setCooldown(180);
         vm.stopPrank();
@@ -289,7 +296,7 @@ contract AeroRebalancerForkTest is Test {
         AeroRebalancer.PreviewResult memory r = mod.previewRebalance();
         assertTrue(r.canRebalance);
         assertEq(r.newUpper - r.newLower, width);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
         _assertCentered(mod, ctx, width);
         uint256 unlock = block.timestamp + 180;
@@ -336,6 +343,15 @@ contract AeroRebalancerForkTest is Test {
     // Audit 1335 M-1: the market moves, the TWAP lags, and a keeper pushes spot back onto the stale TWAP in its own
     // transaction before calling rebalance. Spot-only gates pass; the recent mean does not.
     function test_keeperCannotRebalanceAtStaleTwap() public {
+        _staleTwap(45, 60);
+    }
+
+    // Audit 1336 M-1: a move only two seconds old barely shows in a 30-second mean.
+    function test_keeperCannotRebalanceSecondsAfterMove() public {
+        _staleTwap(2, 60);
+    }
+
+    function _staleTwap(uint256 age, int24 move) internal {
         vm.skip(!forkAvailable);
         vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
         safe = new MinimalSafe();
@@ -345,23 +361,49 @@ contract AeroRebalancerForkTest is Test {
         mod.setCurrentTokenId(id);
         mod.setMaxSlippageBps(50);
         mod.setMaxTickDeviation(20);
-        mod.requestRedeploy(1 days);
+        mod.requestRedeploy(uint64(block.timestamp + 1 days));
         vm.stopPrank();
         (uint160 start, int24 t0,,,,) = ICLPool(POOL).slot0();
         assertTrue(mod.previewRebalance().canRebalance, "calm baseline");
 
-        _swap(CBBTC, 1000e8, TickMath.getSqrtRatioAtTick(t0 + 60));
-        vm.warp(block.timestamp + 45);
+        _swap(CBBTC, 1000e8, TickMath.getSqrtRatioAtTick(t0 + move));
+        vm.warp(block.timestamp + age);
         (, int24 moved,,,,) = ICLPool(POOL).slot0();
-        assertGe(moved, t0 + 59, "market moved");
+        assertGe(moved, t0 + move - 1, "market moved");
         _swap(WETH, 100_000e18, start); // keeper's own push, same block as the rebalance
         (, int24 back,,,,) = ICLPool(POOL).slot0();
         assertLe(back, t0 + 1, "spot parked on stale TWAP");
 
         assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
         mod.rebalance(type(uint256).max);
+    }
+
+    // A move inside the current second is invisible to every pool mean. The independent price sees it.
+    function test_referencePriceBlocksUnseenMove() public {
+        vm.skip(!forkAvailable);
+        vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
+        safe = new MinimalSafe();
+        AeroRebalancer mod = _deploy(false);
+        (uint256 id,,) = _mint(-50, 50, 1e18, 1e7);
+        vm.startPrank(address(safe));
+        mod.setCurrentTokenId(id);
+        mod.requestRedeploy(uint64(block.timestamp + 1 days));
+        vm.stopPrank();
+        assertTrue(mod.previewRebalance().canRebalance, "calm baseline");
+        address feed = mod.FEED0();
+        (uint80 a, int256 px, uint256 b, uint256 c, uint80 d) = IAggregatorV3(feed).latestRoundData();
+        for (uint256 k = 0; k < 2; ++k) {
+            int256 moved = k == 0 ? px * 101 / 100 : px * 99 / 100;
+            vm.mockCall(
+                feed, abi.encodeWithSelector(IAggregatorV3.latestRoundData.selector), abi.encode(a, moved, b, c, d)
+            );
+            assertEq(mod.previewRebalance().reason, AeroRebalancer.BadReference.selector);
+            vm.prank(keeper, keeper);
+            vm.expectRevert(AeroRebalancer.BadReference.selector);
+            mod.rebalance(type(uint256).max);
+        }
     }
 
     function _redeploy(bool staked, uint256 push) internal {
@@ -381,15 +423,15 @@ contract AeroRebalancerForkTest is Test {
         deal(WETH, address(safe), 1e18, false);
 
         assertEq(mod.previewRebalance().reason, AeroRebalancer.InRange.selector);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         vm.expectRevert(AeroRebalancer.InRange.selector);
         mod.rebalance(dl);
 
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         vm.expectRevert(AeroRebalancer.NotSafe.selector);
-        mod.requestRedeploy(1 hours);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
         vm.prank(address(safe));
-        mod.requestRedeploy(1 hours);
+        mod.requestRedeploy(uint64(block.timestamp + 1 hours));
         if (staked) {
             assertEq(mod.previewRebalance().reason, AeroRebalancer.PenaltyWindow.selector);
             vm.roll(block.number + 200);
@@ -408,14 +450,14 @@ contract AeroRebalancerForkTest is Test {
             assertLt(t1, t0 - 2, "price moved");
         }
         assertTrue(mod.previewRebalance().canRebalance, "eligible");
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(dl);
         _assertCentered(mod, ctx, 600);
         assertEq(mod.redeployValidUntil(), 0, "one shot");
         assertLt(IERC20Minimal(WETH).balanceOf(address(safe)), 2e16, "deposit deployed");
 
         vm.warp(block.timestamp + 601);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         vm.expectRevert(AeroRebalancer.InRange.selector);
         mod.rebalance(dl);
     }
@@ -433,7 +475,7 @@ contract AeroRebalancerForkTest is Test {
         vm.prank(address(safe));
         mod.setCurrentTokenId(oldId);
         vm.roll(block.number + 200);
-        vm.prank(keeper);
+        vm.prank(keeper, keeper);
         AeroRebalancer.RebalanceCtx memory ctx = mod.rebalance(block.timestamp + 5 minutes);
         _assertCentered(mod, ctx, width);
     }

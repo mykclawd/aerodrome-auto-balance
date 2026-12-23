@@ -47,6 +47,15 @@ contract MockPool {
         recentTick = t;
     }
 
+    bool internal lastSet;
+    int24 internal lastTick;
+
+    /// @dev Tick of the last completed second.
+    function setLastTick(int24 t) external {
+        lastSet = true;
+        lastTick = t;
+    }
+
     function observe(uint32[] calldata ago)
         external
         view
@@ -55,10 +64,11 @@ contract MockPool {
         tickCumulatives = new int56[](2);
         tickCumulatives[0] = tickCumulativeAtWindowStart;
         tickCumulatives[1] = tickCumulativeNow;
-        if (ago[0] == 30) {
+        if (ago[0] <= 30) {
             // cumulatives in tests describe a 600-second window
             int56 mean = recentSet ? int56(recentTick) : (tickCumulativeNow - tickCumulativeAtWindowStart) / 600;
-            tickCumulatives[1] = tickCumulatives[0] + mean * 30;
+            if (ago[0] == 1 && lastSet) mean = lastTick;
+            tickCumulatives[1] = tickCumulatives[0] + mean * int56(uint56(ago[0]));
         }
         slpcX128 = new uint160[](2);
     }

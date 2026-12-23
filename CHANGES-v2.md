@@ -58,8 +58,8 @@ See the "Audit log" section below (appended as each onedollaraudit.com report is
 
 ## Dedicated-vault configuration (PR 2)
 
-- `setTargetWidth`, `setCooldown` and `setUseAllBalances` are Safe-only settings, so width and capital use change without a new deployment. Width floor is 50 ticks: below that the range is too close to the deviation gate to mint reliably, and 30-day replays lost most at narrow widths.
-- `requestRedeploy(ttl)` allows one rebalance while the position is still in range. At wide settings price may not leave the range for weeks, which would otherwise delay a new width, a deposit or leftovers. It replaces only the exit condition; spot must be within half the effective deviation of TWAP both ways, and every other check still applies.
+- `setTargetWidth`, `setCooldown` and `setUseAllBalances` are Safe-only settings, so width and capital use change without a new deployment. Width floor is 100 ticks: narrower ranges leave more leftovers, spend the loss budget faster, sit closer to the deviation gate, and 30-day replays lost most at narrow widths.
+- `requestRedeploy(validUntil)` allows one rebalance while the position is still in range. At wide settings price may not leave the range for weeks, which would otherwise delay a new width, a deposit or leftovers. It replaces only the exit condition; spot must be within half the effective deviation of TWAP both ways, and every other check still applies.
 - Withdrawal minimums now use the lower of the spot and TWAP amounts. In range the token mix moves with every tick, so a TWAP-only minimum rejects honest withdrawals. The out-of-range path is unchanged because both prices sit on the same side.
 
 ### Audit 1335 (ccd73a2): 0 critical, 0 high, 1 medium, 9 low
@@ -67,3 +67,10 @@ See the "Audit log" section below (appended as each onedollaraudit.com report is
 - **M-1 fixed.** All price gates read spot inside the caller's transaction, so a hostile keeper could push spot back onto a lagging TWAP and make the Safe trade at the stale price without the loss budget noticing. A 30-second mean must now agree with the TWAP as well. Covered by a fork test that performs the push and a unit test of the exact boundary.
 - **Fixed:** L-1 (request expires, is cleared by configuration changes, only waives the exit conditions), L-2 and I-11 (TWAP window 300 to 1,800 s everywhere), L-3 (more observation slots than window seconds; the pool can store one per second), L-4 (dust swaps skipped), L-5 (documentation), L-8 (floors: 4 ticks, 8 bps slippage, 5 bps loss), I-1 (preview sizes at spot), I-3 (comment), I-5 (budget checked first), I-7 (allowances checked when registering), I-13 (post-swap gate also keyed on output).
 - **Accepted:** L-6 (outages) is a keeper rule, since the keeper already refuses to act when an independent price disagrees; L-7 (oversized one-sided deposits) is documented and far above this vault's size; L-9 is handled by deploying with no keepers; I-2, I-4, I-6, I-8, I-9, I-10, I-12 are documented trade-offs or not reachable on Base.
+
+### Audit 1336 (e53032d): 0 critical, 0 high, 1 medium, 6 low
+
+- **M-1 fixed.** The 30-second mean could not see a move from the last few seconds or the current one. Three layers now cover it: the last completed second must agree with TWAP too; the TWAP must be within 40 bps of the Chainlink ETH/BTC ratio; and a keeper must be a plain EOA, so it cannot push, rebalance and unwind atomically. Over 30 days the pool's 10-minute mean was a median of 6 and a 99th percentile of 33 ticks from Chainlink at evenly spaced samples, so the 40 bps limit mostly stops rebalances during fast moves, as intended. Fork tests cover moves 45 s old, 2 s old, and one that only the reference price can see.
+- This also closes the outage gap accepted after 1335 (L-6), on-chain rather than by keeper rule.
+- **Fixed:** L-1 (every risk, keeper and budget change clears a request; none while paused), L-2 (absolute expiry), L-5 (cannot expire inside a running cooldown), L-6 (TWAP must sit in the middle half of the new range), I-1 (per-call loss cap at most 50 bps), I-3 in part (preview shares every start condition).
+- **Reduced and accepted:** L-3 and L-4 shrink with width, so the floor is back to 100 ticks. This vault runs `useAllBalances`, which redeploys leftovers. I-2, I-4, I-5, I-6 and I-7 are documented or not reachable here.
