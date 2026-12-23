@@ -26,7 +26,7 @@ Legacy contract: tag `v1-aerodrome-legacy` (`src/AerodromeRebalancer.sol`). v2 c
 - **Module-enabled check moved to the top of `rebalance`** (`ModuleDisabled`), and `previewRebalance` reports it.
 - **Swap output check.** Reverts if the router spent more than `amountIn` or delivered less than `minOut`.
 - **Distinct `NotKeeper` error** for unauthorized `rebalance` callers.
-- **Minimum TWAP window of 60 s** (was any non-zero value).
+- **TWAP window bounded to 300–1,800 s** (was any non-zero value).
 - **New-range tick bounds** checked against `TickMath.MIN_TICK`/`MAX_TICK`.
 - **Stricter approve return decoding** (`ret.length == 32`).
 
@@ -74,3 +74,12 @@ See the "Audit log" section below (appended as each onedollaraudit.com report is
 - This also closes the outage gap accepted after 1335 (L-6), on-chain rather than by keeper rule.
 - **Fixed:** L-1 (every risk, keeper and budget change clears a request; none while paused), L-2 (absolute expiry), L-5 (cannot expire inside a running cooldown), L-6 (TWAP must sit in the middle half of the new range), I-1 (per-call loss cap at most 50 bps), I-3 in part (preview shares every start condition).
 - **Reduced and accepted:** L-3 and L-4 shrink with width, so the floor is back to 100 ticks. This vault runs `useAllBalances`, which redeploys leftovers. I-2, I-4, I-5, I-6 and I-7 are documented or not reachable here.
+
+### Audit 1337 (22dd66c): 0 critical, 0 high, 2 medium, 8 low
+
+The audit confirms the stale-TWAP attack of 1335 and 1336 no longer works.
+
+- **M-1 fixed.** A keeper could still push spot within the band in a separate transaction of the same block (about 17 bps of capital per call, mostly recorded). Spot must now be within 2 ticks of the last completed second. This applies to every caller, which also closes L-1 (a relayed Safe transaction).
+- **M-2 reduced, remainder accepted.** After a sequencer stall, catch-up blocks carry old timestamps, so every on-chain freshness check can pass at pre-stall prices. The EVM has no real clock, so no contract can rule this out. On-chain: feed answers must be under 25 minutes old and postdate the last sequencer change. Off-chain: the keeper refuses to send when the chain head lags real time and uses short deadlines. Rejecting zero-gas-price deposit transactions was considered and left out: it would also reject ordinary call simulation, which the keeper depends on.
+- **Fixed:** L-2 (feed age; measured maximum over 30 days was 1,207 s), L-3 (preview checks custody, liquidity and the middle-half rule), L-4 (a request needs a 5-minute usable window), L-5 (one symmetric start band, half the effective deviation), L-6 (deploy-time keepers removed), L-7 (the only external dependency, a reentrancy guard, is now in the contract; test libraries do not affect the bytecode), L-8 (deviation setting capped at 24 ticks, below the middle-half rule).
+- **Informational items** are documented in the README or accepted. A sustained cbBTC/BTC basis above 40 bps, or a retired feed, stops the module and needs a replacement; that is the intended failure direction.

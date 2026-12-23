@@ -67,7 +67,8 @@ contract MockPool {
         if (ago[0] <= 30) {
             // cumulatives in tests describe a 600-second window
             int56 mean = recentSet ? int56(recentTick) : (tickCumulativeNow - tickCumulativeAtWindowStart) / 600;
-            if (ago[0] == 1 && lastSet) mean = lastTick;
+            // with no trade in the current second, the last completed second closed at spot
+            if (ago[0] == 1) mean = lastSet ? lastTick : tick;
             tickCumulatives[1] = tickCumulatives[0] + mean * int56(uint56(ago[0]));
         }
         slpcX128 = new uint160[](2);

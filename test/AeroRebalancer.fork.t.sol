@@ -39,8 +39,6 @@ contract AeroRebalancerForkTest is Test {
     }
 
     function _deploy(bool staked) internal returns (AeroRebalancer mod) {
-        address[] memory initialKeepers = new address[](1);
-        initialKeepers[0] = keeper;
         mod = new AeroRebalancer(
             AeroRebalancer.ConstructorParams({
                 safe: address(safe),
@@ -49,7 +47,6 @@ contract AeroRebalancerForkTest is Test {
                 npm: NPM,
                 swapRouter: SWAP_ROUTER,
                 stakeInGauge: staked,
-                initialKeepers: initialKeepers,
                 twapWindow: 600,
                 maxTickDeviation: 20,
                 maxSlippageBps: 50,
@@ -60,6 +57,8 @@ contract AeroRebalancerForkTest is Test {
             })
         );
         safe.enableModule(address(mod));
+        vm.prank(address(safe));
+        mod.setKeeper(keeper, true);
     }
 
     function _mint(int24 lowerOffset, int24 upperOffset, uint256 fundWeth, uint256 fundCbBTC)
@@ -210,7 +209,6 @@ contract AeroRebalancerForkTest is Test {
 
     function test_fork_constructor_rejectsGaugeInFeeMode() public {
         vm.skip(!forkAvailable);
-        address[] memory none = new address[](0);
         vm.expectRevert(AeroRebalancer.ConfigMismatch.selector);
         new AeroRebalancer(
             AeroRebalancer.ConstructorParams({
@@ -220,7 +218,6 @@ contract AeroRebalancerForkTest is Test {
                 npm: NPM,
                 swapRouter: SWAP_ROUTER,
                 stakeInGauge: false,
-                initialKeepers: none,
                 twapWindow: 600,
                 maxTickDeviation: 20,
                 maxSlippageBps: 50,
@@ -380,6 +377,31 @@ contract AeroRebalancerForkTest is Test {
         mod.rebalance(type(uint256).max);
     }
 
+    // Audit 1337 M-1: a plain-EOA keeper pushes spot in a separate transaction of the same block. It stays inside the
+    // TWAP band, so only the in-block limit sees it.
+    function test_keeperCannotBracketInSameBlock() public {
+        vm.skip(!forkAvailable);
+        vm.createSelectFork(vm.envString("BASE_RPC_URL"), 72595553);
+        safe = new MinimalSafe();
+        AeroRebalancer mod = _deploy(false);
+        (uint256 id,,) = _mint(-50, 50, 1e18, 1e7);
+        vm.startPrank(address(safe));
+        mod.setCurrentTokenId(id);
+        mod.setMaxSlippageBps(50);
+        mod.requestRedeploy(uint64(block.timestamp + 1 days));
+        vm.stopPrank();
+        (, int24 t0,,,,) = ICLPool(POOL).slot0();
+        assertTrue(mod.previewRebalance().canRebalance, "calm baseline");
+        _swap(CBBTC, 1000e8, TickMath.getSqrtRatioAtTick(t0 + 5));
+        assertEq(mod.previewRebalance().reason, AeroRebalancer.TwapDeviation.selector);
+        vm.prank(keeper, keeper);
+        vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+        mod.rebalance(type(uint256).max);
+        vm.prank(address(safe)); // the Safe path is covered too
+        vm.expectRevert(AeroRebalancer.TwapDeviation.selector);
+        mod.rebalance(type(uint256).max);
+    }
+
     // A move inside the current second is invisible to every pool mean. The independent price sees it.
     function test_referencePriceBlocksUnseenMove() public {
         vm.skip(!forkAvailable);
@@ -448,6 +470,8 @@ contract AeroRebalancerForkTest is Test {
                 );
             (, int24 t1,,,,) = ICLPool(POOL).slot0();
             assertLt(t1, t0 - 2, "price moved");
+            assertFalse(mod.previewRebalance().canRebalance, "blocked in the same second");
+            vm.warp(vm.getBlockTimestamp() + 2);
         }
         assertTrue(mod.previewRebalance().canRebalance, "eligible");
         vm.prank(keeper, keeper);

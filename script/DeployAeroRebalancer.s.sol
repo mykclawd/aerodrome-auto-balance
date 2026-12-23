@@ -11,7 +11,6 @@ import {AeroRebalancer} from "../src/AeroRebalancer.sol";
 ///         Env:
 ///           SAFE_ADDRESS      (required) Safe that owns the position and enables this module
 ///           REWARD_MODE       (optional) "aero" (default; stake in gauge, earn AERO) or "fees" (unstaked, earn swap fees)
-///           KEEPER_ADDRESSES  (optional) comma-separated keeper allowlist
 ///         Pass the deployer key on the CLI (`--private-key`, `--keystore`, `--ledger`); never in `.env`.
 ///         After deploy, Safe owners must call `Safe.enableModule(<module>)` and `module.setCurrentTokenId(<nft>)`.
 contract DeployAeroRebalancer is Script {
@@ -26,15 +25,6 @@ contract DeployAeroRebalancer is Script {
     address internal constant SEQUENCER_UPTIME = 0xBCF85224fc0756B9Fa45aA7892530B47e10b6433;
 
     function run() external returns (AeroRebalancer module) {
-        address[] memory defaultKeepers = new address[](0);
-        return _run(vm.envOr("KEEPER_ADDRESSES", ",", defaultKeepers));
-    }
-
-    function run(address[] memory initialKeepers) external returns (AeroRebalancer module) {
-        return _run(initialKeepers);
-    }
-
-    function _run(address[] memory initialKeepers) internal returns (AeroRebalancer module) {
         address safe = vm.envAddress("SAFE_ADDRESS");
         require(block.chainid == 8453 && safe.code.length > 0, "Base Safe required");
         string memory mode = vm.envOr("REWARD_MODE", string("aero"));
@@ -50,7 +40,6 @@ contract DeployAeroRebalancer is Script {
             npm: NPM,
             swapRouter: SWAP_ROUTER,
             stakeInGauge: staked,
-            initialKeepers: initialKeepers,
             twapWindow: 600, // 10 min
             maxTickDeviation: 20, // ~0.2% spot vs TWAP
             maxSlippageBps: 50, // 0.5% on swap / mint / withdraw mins
@@ -67,11 +56,9 @@ contract DeployAeroRebalancer is Script {
         console2.log("AeroRebalancer deployed at:", address(module));
         console2.log("Safe:", safe);
         console2.log("Reward mode:", mode);
-        for (uint256 i = 0; i < initialKeepers.length; ++i) {
-            console2.log("Initial keeper:", initialKeepers[i]);
-        }
         console2.log("Next steps for Safe owners:");
         console2.log("  1. Safe.enableModule(<this address>)");
-        console2.log("  2. module.setCurrentTokenId(<position NFT id>)");
+        console2.log("  2. module.setKeeper(<keeper>, true)");
+        console2.log("  3. module.setCurrentTokenId(<position NFT id>)");
     }
 }
