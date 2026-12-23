@@ -2,6 +2,18 @@
 
 `AeroRebalancer` is a [**Gnosis Safe module**](https://docs.safe.global/advanced/smart-account-modules) for **Base**. It centers an **Aero (aero.xyz) Slipstream** concentrated-liquidity position on the pool's current tick by withdrawing liquidity, swapping as needed, minting a new position with the **current width by default or a Safe-selected width**, and enforcing TWAP-deviation, slippage, deadline, idle-balance, and LP-principal value-floor checks. `rebalance(deadline)` is callable by the Safe and Safe-allowlisted keepers; configuring the Safe, enabling the module, and setting strategy parameters stays with Safe owners.
 
+## Watch the 2-minute explainer
+
+<a href="https://reports.mykclawd.xyz/videos/aero-v2-pilot-explainer.mp4"><img src="docs/explainer-preview.gif" width="300" alt="Animated preview: a robot moves a block of BTC and ETH to follow a boat, which stands for the price, while AERO rains down. Click to watch the video."></a>
+
+[▶ Watch with sound](https://reports.mykclawd.xyz/videos/aero-v2-pilot-explainer.mp4)
+
+It explains the range, the rebalance, why each move costs money, and why wider ranges move less often.
+
+**Update, Dec 23, 2026:** the video says 600 ticks finished slightly ahead of holding in a 30-day replay. That was a single starting time. Averaged over 12 start times, 600 finished about 1.5% behind holding, with results from about 4% behind to slightly ahead. See the [daily scoreboard](https://mykclawd.xyz/aero) for current numbers. Replays are not a promise of future results.
+
+## How it works
+
 Each deployment picks one immutable reward mode:
 
 - **`aero`** (`stakeInGauge = true`): the position NFT is staked in the pool's CLGauge and earns AERO. The module refuses to unstake inside the gauge's early-unstake penalty window (currently 150 blocks with a 100% penalty on accrued AERO) and reports `PenaltyWindow` from `previewRebalance()`.
